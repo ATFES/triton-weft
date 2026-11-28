@@ -625,3 +625,45 @@ def test_brgemm_loop_accumulator_preserves_initial_snapshot(tmp_path, allow, eng
     kernel[(1,)](a, b, init, result)
     np.testing.assert_array_equal(result, init + 4 * a if scale_carry else 3 * a)
     np.testing.assert_array_equal(init, 7)
+
+
+@pytest.mark.parametrize("multiple", ["%k", "%unrelated"])
+def test_dynamic_brgemm_proves_the_reduction_extent(tmp_path, multiple):
+    import triton
+    from triton.compiler.errors import BackendCompilationError
+    from triton.backends.weft.driver import WeftDriver
+    from weft_core.compiler import x86_target_capabilities
+
+    target = WeftDriver().get_current_target()
+    if target.arch != "x86_64" or not x86_target_capabilities(
+            target.march, target.abi, target.vlen_bits)["onednn_brgemm"]["bf16"]:
+        pytest.skip("requires BF16 oneDNN BRGEMM")
+    def ty(shape, axes, dtype):
+        enc = f'!weft_kernel.encoding<"{dtype}","dense","dense.{dtype}",[]>'
+        return f'!weft_kernel.view<{enc},{shape},{axes}>', f'!weft_kernel.value<{dtype},{shape},{axes}>'
+    va,a=ty('[16,-1]','[1,2]','bf16');vb,b=ty('[-1,16]','[2,3]','bf16');vc,c=ty('[16,16]','[1,3]','f32')
+    path = tmp_path / 'dynamic_k.weftir'
+    path.write_text(f'''module {{
+    "weft_kernel.kernel"() <{{sym_name="test_prefix",source="contraction",arg_names=["A","B","Y","unrelated"],arg_access=["read","read","write","none"],arg_alias_sets=array<i64:0,1,2,-1>,shape_symbols=["K"]}}> ({{
+    ^bb0(%a:{va},%b:{vb},%c:{vc},%unrelated:index):
+    %root="weft_kernel.root_domain"():()->!weft_kernel.domain<"root",0,-1,0,"root","exact">
+    %k="weft_kernel.symbol"() <{{kind="shape",name="K",choices=array<i64>}}>:()->index
+    %div=arith.constant 2:index
+    %zero=arith.constant 0:index
+    %rem="weft_kernel.binary"({multiple},%div) <{{kind="mod"}}>:(index,index)->index
+    %even="weft_kernel.compare"(%rem,%zero) <{{predicate="eq"}}>:(index,index)->i1
+    "weft_kernel.assume"(%even):(i1)->()
+    %x="weft_kernel.admit"(%a):({va})->{a}
+    %y="weft_kernel.admit"(%b):({vb})->{b}
+    %z="weft_kernel.outer_contract"(%x,%y) <{{acc_type=f32,over=array<i64:2>,engine="onednn-brgemm-bf16",allow_subnormal_ftz=true}}>:({a},{b})->{c}
+    "weft_kernel.commit"(%z,%c):({c},{vc})->()
+    "weft_kernel.return"():()->()
+    }}):()->()
+    }}''')
+
+    if multiple == "%unrelated":
+        with pytest.raises(BackendCompilationError, match="requires even reduction extent K"):
+            triton.compile(str(path), target=target)
+        return
+    compiled = triton.compile(str(path), target=target)
+    assert "__weft_onednn_brgemm_execute" in compiled.asm["llir"]

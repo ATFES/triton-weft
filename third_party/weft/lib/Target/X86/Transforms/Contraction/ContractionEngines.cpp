@@ -1,5 +1,6 @@
 #include "Transforms/Contraction/ContractionEngines.h"
 #include "Weft/Analysis/LogicalAxes.h"
+#include "Weft/Dialect/Kernel/IR/ShapeBindings.h"
 #include "Weft/Dialect/Kernel/IR/KernelDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -45,34 +46,53 @@ bool hasReductionDivisibilityProof(Operation &op, int64_t factor) {
   auto pos = llvm::find(la, over[0]);
   if (pos == la.end()) return false;
   size_t kIdx = static_cast<size_t>(pos - la.begin());
-  bool proven = false;
-  if (auto block = op.getBlock()) {
-    for (Operation &prev : *block) {
-      if (&prev == &op) break;
+  auto shape = cast<wk::ValueType>(op.getOperand(0).getType()).getShape();
+  int64_t dimension = shape[kIdx];
+  if (dimension >= 0)
+    return dimension % factor == 0;
+
+  auto kernel = op.getParentOfType<wk::KernelOp>();
+  Value local = weft::localShapeExtent<wk::LocalShapeOp>(&op, -dimension);
+  auto matchesExtent = [&](Value v) {
+    if (local && (v == local || v == local.getDefiningOp<wk::LocalShapeOp>().getExtent()))
+      return true;
+    auto symbol = v.getDefiningOp<wk::SymbolOp>();
+    return symbol && symbol.getKind() == "shape" && kernel &&
+           -dimension <= static_cast<int64_t>(kernel.getShapeSymbols().size()) &&
+           cast<StringAttr>(kernel.getShapeSymbols()[-dimension - 1]).getValue() == symbol.getName();
+  };
+  // Facts about data lanes or an unrelated multiple in this block do not
+  // constrain the length of the contraction's reduction axis.
+  for (Operation *scope = &op; scope && scope != kernel.getOperation();
+       scope = scope->getParentOp()) {
+    for (Operation *prev = scope->getPrevNode(); prev; prev = prev->getPrevNode()) {
       if (auto fact = dyn_cast<wk::ValueFactOp>(prev)) {
-        if (fact.getKind() == "divisibility" && !fact.getInputs().empty() &&
-            fact.getInputs().back() == op.getOperand(0) &&
-            kIdx < fact.getValues().size() &&
-            fact.getValues()[kIdx] % factor == 0)
-          proven = true;
+        if (fact.getKind() == "divisibility" && fact.getInputs().size() == 1 &&
+            matchesExtent(fact.getInputs().front()) && fact.getValues().front() % factor == 0)
+          return true;
       }
-      if (auto assume = dyn_cast<wk::AssumeOp>(prev)) {
-        if (auto cmp = assume.getCondition().getDefiningOp<arith::CmpIOp>();
-            cmp && cmp.getPredicate() == arith::CmpIPredicate::eq) {
-          APInt zero;
-          if (matchPattern(cmp.getRhs(), m_ConstantInt(&zero)) && zero.isZero()) {
-            if (auto rem = cmp.getLhs().getDefiningOp<arith::RemUIOp>()) {
-              APInt div;
-              if (matchPattern(rem.getRhs(), m_ConstantInt(&div)) &&
-                  div.getSExtValue() > 0 && div.getSExtValue() % factor == 0)
-                proven = true;
-            }
-          }
-        }
+      auto assume = dyn_cast<wk::AssumeOp>(prev);
+      auto cmp = assume ? assume.getCondition().getDefiningOp<wk::CompareOp>() : wk::CompareOp{};
+      if (!cmp || cmp.getPredicate() != "eq")
+        continue;
+      auto literal = [](Value value) -> IntegerAttr {
+        if (auto c = value.getDefiningOp<wk::ConstantOp>())
+          return dyn_cast<IntegerAttr>(c.getValue());
+        if (auto c = value.getDefiningOp<arith::ConstantOp>())
+          return dyn_cast<IntegerAttr>(c.getValue());
+        return {};
+      };
+      auto zero = literal(cmp.getRhs());
+      auto rem = cmp.getLhs().getDefiningOp<wk::BinaryOp>();
+      if (zero && zero.getValue().isZero() && rem && rem.getKind() == "mod" &&
+          matchesExtent(rem.getLhs())) {
+        auto divisor = literal(rem.getRhs());
+        if (divisor && divisor.getInt() > 0 && divisor.getInt() % factor == 0)
+          return true;
       }
     }
   }
-  return proven;
+  return false;
 }
 } // namespace
 
