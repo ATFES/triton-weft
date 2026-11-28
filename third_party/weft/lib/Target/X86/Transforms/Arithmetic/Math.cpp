@@ -6,7 +6,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/Math/Transforms/Passes.h"
+#include "Weft/Transforms/ExpF32.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -309,29 +309,49 @@ public:
         if (auto vector = dyn_cast<VectorType>(type)) attr = DenseElementsAttr::get(vector, scalar);
         return arith::ConstantOp::create(b, loc, type, attr);
       };
+      // SLEEF xexpf: reduce x by q * ln(2), approximate exp on the
+      // reduced interval, and split 2^q so the final result can be subnormal.
       Value x = op.getOperand();
-      Value low = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, x, constant(-80.0));
-      // The SDK approximation flushes tiny results. Rescale low inputs by an
-      // exact binary factor so its polynomial operates on normal values and
-      // the final multiply produces the actual subnormal result.
-      Value shifted = arith::AddFOp::create(b, loc, x, constant(44.361419677734375));
-      shifted = arith::AddFOp::create(b, loc, shifted, constant(-1.21897875e-7));
-      Value bounded = arith::SelectOp::create(b, loc, low, shifted, x);
-      Value approximated = math::ExpOp::create(b, loc, bounded);
-      Value scaled = arith::MulFOp::create(b, loc, approximated, constant(0x1p-64));
-      Value output = arith::SelectOp::create(b, loc, low, scaled, approximated);
-      // The rounded f32 input at this boundary already overflows expf. Retain
-      // the overflow and NaN contract independently of the polynomial's clamp.
-      Value overflow = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGE, x, constant(88.72283935546875));
-      output = arith::SelectOp::create(b, loc, overflow, constant(std::numeric_limits<float>::infinity()), output);
-      Value nan = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, x, x);
-      output = arith::SelectOp::create(b, loc, nan, x, output);
-      b.replaceOp(op, output);
+      Value q = math::RoundEvenOp::create(b, loc, arith::MulFOp::create(
+          b, loc, x, constant(weft::expf_u10::invLn2)));
+      auto fma = [&](Value a, Value c, Value d) -> Value {
+        return math::FmaOp::create(b, loc, a, c, d);
+      };
+      Value r = fma(q, constant(weft::expf_u10::negLn2Hi), x);
+      r = fma(q, constant(weft::expf_u10::negLn2Lo), r);
+      const auto &coeff = weft::expf_u10::coefficients;
+      Value p = constant(coeff.front());
+      for (float c : ArrayRef<float>(coeff).drop_front())
+        p = fma(p, r, constant(c));
+      p = arith::AddFOp::create(b, loc, constant(1),
+                                fma(arith::MulFOp::create(b, loc, r, r), p, r));
+      auto vec = dyn_cast<VectorType>(type);
+      Type words = vec ? Type(vec.clone(b.getI32Type())) : Type(b.getI32Type());
+      auto integer = [&](int32_t n) -> Value {
+        auto scalar = b.getI32IntegerAttr(n);
+        TypedAttr attr = vec ? TypedAttr(DenseElementsAttr::get(cast<VectorType>(words), scalar)) : TypedAttr(scalar);
+        return arith::ConstantOp::create(b, loc, words, attr);
+      };
+      auto powerOfTwo = [&](Value n) -> Value {
+        auto biased = arith::AddIOp::create(b, loc, n, integer(127));
+        return arith::BitcastOp::create(b, loc, type,
+            arith::ShLIOp::create(b, loc, biased, integer(23)));
+      };
+      Value k = arith::FPToSIOp::create(b, loc, words, q);
+      Value half = arith::ShRSIOp::create(b, loc, k, integer(1));
+      Value out = arith::MulFOp::create(b, loc,
+          arith::MulFOp::create(b, loc, p, powerOfTwo(half)),
+          powerOfTwo(arith::SubIOp::create(b, loc, k, half)));
+      auto select = [&](arith::CmpFPredicate pred, Value threshold, Value result) {
+        auto condition = arith::CmpFOp::create(b, loc, pred, x, threshold);
+        out = arith::SelectOp::create(b, loc, condition, result, out);
+      };
+      select(arith::CmpFPredicate::OLE, constant(-104.0f), constant(0.0f));
+      select(arith::CmpFPredicate::OGE, constant(88.72283935546875f),
+             constant(std::numeric_limits<float>::infinity()));
+      select(arith::CmpFPredicate::UNO, x, x);
+      b.replaceOp(op, out);
     }
-    RewritePatternSet patterns(&getContext());
-    populateMathPolynomialApproximationPatterns(patterns,
-        [](StringRef name) { return name == math::ExpOp::getOperationName(); });
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) signalPassFailure();
   }
 };
 } // namespace

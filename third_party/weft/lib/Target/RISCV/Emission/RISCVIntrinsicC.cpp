@@ -60,35 +60,7 @@ mlir::LogicalResult weft::emitSelectedRISCVIntrinsicC(mlir::ModuleOp module,
          << "  memcpy(p, &value, sizeof(value));\n"
          << "}\n"
          << "\n";
-  output << R"C(static inline __attribute__((always_inline, unused)) float weft_exp_f32(float x) {
-  if (x != x) return x;
-  if (x == 0.0f) return 1.0f;
-  if (x >= 89.0f) return INFINITY;
-  if (x <= -104.0f) return 0.0f;
-  float z = __builtin_fmaf(x, 0x1.715476p+0f, 0x1.8p23f);
-  float n = z - 0x1.8p23f;
-  float r = __builtin_fmaf(-n, 0x1.62e4p-1f, x);
-  r = __builtin_fmaf(-n, 0x1.7f7d1cp-20f, r);
-  float p = 1.0f / 40320.0f;
-  p = __builtin_fmaf(p, r, 1.0f / 5040.0f);
-  p = __builtin_fmaf(p, r, 1.0f / 720.0f);
-  p = __builtin_fmaf(p, r, 1.0f / 120.0f);
-  p = __builtin_fmaf(p, r, 1.0f / 24.0f);
-  p = __builtin_fmaf(p, r, 1.0f / 6.0f);
-  p = __builtin_fmaf(p, r, 0.5f);
-  p = __builtin_fmaf(p, r, 1.0f);
-  p = __builtin_fmaf(p, r, 1.0f);
-  int32_t exponent = (int32_t)n;
-  int32_t first = exponent < -126 ? -126 : exponent > 127 ? 127 : exponent;
-  int32_t second = exponent - first;
-  uint32_t a = (uint32_t)(first + 127) << 23;
-  uint32_t b = (uint32_t)(second + 127) << 23;
-  float scale_a, scale_b;
-  __builtin_memcpy(&scale_a, &a, sizeof(a));
-  __builtin_memcpy(&scale_b, &b, sizeof(b));
-  return (p * scale_b) * scale_a;
-}
-static inline __attribute__((always_inline, unused)) float weft_log_f32(float x) {
+  output << R"C(static inline __attribute__((always_inline, unused)) float weft_log_f32(float x) {
   if (x != x || x < 0.0f) return NAN;
   if (x == 0.0f) return -INFINITY;
   if (x == INFINITY) return INFINITY;

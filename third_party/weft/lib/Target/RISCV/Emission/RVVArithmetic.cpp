@@ -1,4 +1,6 @@
 #include "Emitter.h"
+#include "Weft/Transforms/ExpF32.h"
+#include "llvm/Support/Format.h"
 #include "Weft/Analysis/ReductionIdentity.h"
 #include "Weft/Dialect/RISCV/IR/Layout.h"
 #include "Weft/Dialect/RISCV/IR/Numerics.h"
@@ -275,7 +277,7 @@ mlir::LogicalResult Emitter::compileUnary(riscv::UnaryOp operation) {
       -> std::optional<std::string> {
     std::string expression;
     if (selected == "scalar.exp-approx-f32" && element.isF32())
-      expression = "weft_exp_f32(" + source.str() + ")";
+      expression = "expf(" + source.str() + ")";
     else if (selected == "scalar.log-approx-f32" && element.isF32())
       expression = "weft_log_f32(" + source.str() + ")";
     else if (selected == "scalar.neg")
@@ -468,181 +470,74 @@ mlir::LogicalResult Emitter::compileUnary(riscv::UnaryOp operation) {
     bindings[operation.getResult()] = std::move(result);
     return mlir::success();
   }
-  if (selected == "rvv.exp-normal-f32" || selected == "rvv.exp-nonpositive-f32") {
-    if (!element.isF32()) return fail(operation, "bounded RVV exponential requires f32");
-    const bool nonpositive = selected == "rvv.exp-nonpositive-f32";
+  if (selected == "rvv.exp-normal-f32" || selected == "rvv.exp-nonpositive-f32" ||
+      selected == "rvv.exp-approx-f32") {
+    if (!element.isF32())
+      return fail(operation, "RVV exponential requires FP32");
+    const bool normal = selected == "rvv.exp-normal-f32";
+    const bool general = selected == "rvv.exp-approx-f32";
     auto layout = mlir::cast<riscv::ValueType>(operation.getResult().getType()).getLayout();
-    const std::string suffix = vectorSuffix(operation.getResult()), type = vectorType(operation.getResult());
-    const std::string lmul = lmulSpelling(layout.getLmulEighths());
-    const std::string integer = "i32" + lmul, integerType = "vint32" + lmul + "_t";
-    const std::string mask = std::to_string(256 / layout.getLmulEighths());
+    const auto suffix = vectorSuffix(operation.getResult());
+    const auto lmul = lmulSpelling(layout.getLmulEighths());
+    const auto si = "i32" + lmul;
+    const auto mask = "_b" + std::to_string(256 / layout.getLmulEighths());
     Binding result;
     result.kind = Binding::Kind::Vector;
     for (int64_t part = 0; part < vectorPartCount(operation.getResult()); ++part) {
       auto source = mappedPart(operation.getOperation(), 0, part);
       if (!source || *source >= input->parts.size())
-        return fail(operation, "bounded exponential has no exact numeric part relation");
-      const std::string x = input->parts[*source], vl = partVL(operation.getResult(), part);
-      std::string bounded = x;
-      std::string bias = fresh("exp_bias"), z = fresh("exp_z"), n = fresh("exp_n"), r = fresh("exp_r");
-      line(type + " " + bias + " = __riscv_vfmv_v_f_" + suffix + "(0x1.8p23f, " + vl + ");");
-      line(type + " " + z + " = __riscv_vfmacc_vf_" + suffix + "(" + bias + ", 0x1.715476p+0f, " + bounded + ", " + vl + ");");
-      line(type + " " + n + " = __riscv_vfsub_vv_" + suffix + "(" + z + ", " + bias + ", " + vl + ");");
-      line(type + " " + r + " = __riscv_vfnmsac_vf_" + suffix + "(__riscv_vfnmsac_vf_" + suffix + "(" + bounded +
-           ", 0x1.62e4p-1f, " + n + ", " + vl + "), 0x1.7f7d1cp-20f, " + n + ", " + vl + ");");
-      std::string square = fresh("exp_square"), first = fresh("exp_first"), second = fresh("exp_second"), polynomial = fresh("exp_polynomial");
-      line(type + " " + square + " = __riscv_vfmul_vv_" + suffix + "(" + r + ", " + r + ", " + vl + ");");
-      line(type + " " + first + " = __riscv_vfmacc_vf_" + suffix + "(__riscv_vfmv_v_f_" + suffix +
-           "(0x1.fffdb6p-2f, " + vl + "), 0x1.555e66p-3f, " + r + ", " + vl + ");");
-      line(type + " " + second + " = __riscv_vfmacc_vf_" + suffix + "(__riscv_vfmv_v_f_" + suffix +
-           "(0x1.573e2ep-5f, " + vl + "), 0x1.0e4020p-7f, " + r + ", " + vl + ");");
-      line(first + " = __riscv_vfmacc_vv_" + suffix + "(" + first + ", " + second + ", " + square + ", " + vl + ");");
-      line(type + " " + polynomial + " = __riscv_vfmacc_vv_" + suffix + "(__riscv_vfmul_vf_" + suffix +
-           "(" + r + ", 0x1.ffffecp-1f, " + vl + "), " + first + ", " + square + ", " + vl + ");");
-      std::string out = fresh("exp_value");
-      if (nonpositive) {
-        // The proven domain excludes positive overflow. Normal outputs retain
-        // one scale/FMA; only subnormal lanes need the second normal power.
-        // Unordered lanes keep their NaN polynomial, including in mixed issues.
-        std::string bits = fresh("exp_bits"), scale = fresh("exp_scale"), small = fresh("exp_small");
-        line(integerType + " " + bits + " = __riscv_vsll_vx_" + integer + "(__riscv_vreinterpret_v_" + suffix + "_" + integer +
-             "(" + z + "), 23, " + vl + ");");
-        line(type + " " + scale + " = __riscv_vreinterpret_v_" + integer + "_" + suffix + "(__riscv_vadd_vx_" + integer +
-             "(" + bits + ", 0x3f800000, " + vl + "));");
-        line("vbool" + mask + "_t " + small + " = __riscv_vmflt_vf_" + suffix + "_b" + mask + "(" + n + ", -126.0f, " + vl + ");");
-        line(type + " " + out + " = __riscv_vfmacc_vv_" + suffix + "(" + scale + ", " + polynomial + ", " + scale + ", " + vl + ");");
-        line("if (__riscv_vcpop_m_b" + mask + "(" + small + ", " + vl + ")) {");
-        ++indent;
-        std::string power = fresh("exp_subnormal_power"), alternate = fresh("exp_subnormal");
-        line(type + " " + power + " = __riscv_vreinterpret_v_" + integer + "_" + suffix + "(__riscv_vadd_vx_" + integer +
-             "(" + bits + ", 0x7e000000, " + vl + "));");
-        line(type + " " + alternate + " = __riscv_vfmul_vf_" + suffix + "(__riscv_vfmacc_vv_" + suffix +
-             "(" + power + ", " + polynomial + ", " + power + ", " + vl + "), 0x1p-125f, " + vl + ");");
-        line(out + " = __riscv_vmerge_vvm_" + suffix + "(" + out + ", " + alternate + ", " + small + ", " + vl + ");");
-        line(out + " = __riscv_vfmerge_vfm_" + suffix + "(" + out + ", 0.0f, __riscv_vmflt_vf_" + suffix +
-             "_b" + mask + "(" + n + ", -150.0f, " + vl + "), " + vl + ");");
-        --indent;
-        line("}");
+        return fail(operation, "exponential requires its typed input part");
+      const auto &x = input->parts[*source];
+      const auto vl = partVL(operation.getResult(), part);
+      auto emit = [&](llvm::StringRef label, std::string intrinsic, std::string args) {
+        auto name = fresh(label);
+        line("__auto_type " + name + " = __riscv_" + intrinsic + "(" + args + ", " + vl + ");");
+        return name;
+      };
+      auto fp = [&](float c) {
+        std::string text;
+        llvm::raw_string_ostream(text) << llvm::format("%a", double(c)) << "f";
+        return text;
+      };
+      auto mul = emit("log2e_x", "vfmul_vf_" + suffix, x + ", " + fp(expf_u10::invLn2));
+      auto n = emit("exponent", "vfcvt_x_f_v_" + si, mul);
+      auto q = emit("quotient", "vfcvt_f_x_v_" + suffix, n);
+      auto r = emit("remainder_hi", "vfmacc_vf_" + suffix, x + ", " + fp(expf_u10::negLn2Hi) + ", " + q);
+      r = emit("remainder", "vfmacc_vf_" + suffix, r + ", " + fp(expf_u10::negLn2Lo) + ", " + q);
+      auto poly = emit("poly", "vfmv_v_f_" + suffix, fp(expf_u10::coefficients.front()));
+      for (float c : llvm::ArrayRef<float>(expf_u10::coefficients).drop_front()) {
+        auto term = emit("coeff", "vfmv_v_f_" + suffix, fp(c));
+        poly = emit("poly", "vfmacc_vv_" + suffix, term + ", " + poly + ", " + r);
+      }
+      auto square = emit("square", "vfmul_vv_" + suffix, r + ", " + r);
+      auto local = emit("fraction", "vfmacc_vv_" + suffix, r + ", " + square + ", " + poly);
+      local = emit("exp_remainder", "vfadd_vf_" + suffix, local + ", 1.0f");
+      auto scale = [&](std::string y, std::string exponent) {
+        auto biased = emit("biased", "vadd_vx_" + si, exponent + ", 127");
+        auto bits = emit("bits", "vsll_vx_" + si, biased + ", 23");
+        return emit("scaled", "vfmul_vv_" + suffix, y + ", __riscv_vreinterpret_v_" +
+                    si + "_" + suffix + "(" + bits + ")");
+      };
+      std::string out;
+      if (normal) {
+        out = scale(local, n);
       } else {
-        std::string scale = fresh("exp_scale");
-        line(type + " " + scale + " = __riscv_vreinterpret_v_" + integer + "_" + suffix + "(__riscv_vadd_vx_" + integer +
-             "(__riscv_vsll_vx_" + integer + "(__riscv_vreinterpret_v_" + suffix + "_" + integer +
-             "(" + z + "), 23, " + vl + "), 0x3f800000, " + vl + "));");
-        line(type + " " + out + " = __riscv_vfmacc_vv_" + suffix + "(" + scale + ", " + polynomial + ", " + scale + ", " + vl + ");");
+        auto half = emit("half", "vsra_vx_" + si, n + ", 1");
+        auto rest = emit("rest", "vsub_vv_" + si, n + ", " + half);
+        out = scale(scale(local, half), rest);
+        auto low = emit("underflow", "vmfle_vf_" + suffix + mask, x + ", -104.0f");
+        out = emit("exp", "vfmerge_vfm_" + suffix, out + ", 0.0f, " + low);
+        if (general) {
+          auto high = emit("overflow", "vmfge_vf_" + suffix + mask, x + ", 88.72283935546875f");
+          out = emit("exp", "vfmerge_vfm_" + suffix, out + ", INFINITY, " + high);
+        }
       }
       result.parts.push_back(std::move(out));
     }
     bindings[operation.getResult()] = std::move(result);
     return mlir::success();
   }
-  if (selected == "rvv.exp-approx-f32") {
-    if (!element.isF32())
-      return fail(operation, "selected RVV exp leaf requires f32 elements");
-    Binding result;
-    result.kind = Binding::Kind::Vector;
-    const std::string suffix = vectorSuffix(operation.getResult());
-    const std::string type = vectorType(operation.getResult());
-    auto layout = mlir::cast<riscv::ValueType>(operation.getResult().getType())
-                      .getLayout();
-    const int64_t maskBits = 32 * 8 / layout.getLmulEighths();
-    if (maskBits != 1 && maskBits != 2 && maskBits != 4 && maskBits != 8 &&
-        maskBits != 16 && maskBits != 32 && maskBits != 64)
-      return fail(operation, "selected RVV exp leaf has no legal mask ratio");
-    const std::string unsignedSuffix =
-        "u32" + lmulSpelling(layout.getLmulEighths());
-    const std::string unsignedType =
-        "vuint32" + lmulSpelling(layout.getLmulEighths()) + "_t";
-    const std::string maskType = "vbool" + std::to_string(maskBits) + "_t";
-    for (int64_t partIndex = 0;
-         partIndex < vectorPartCount(operation.getResult()); ++partIndex) {
-      auto sourcePart = mappedPart(operation.getOperation(), 0, partIndex);
-      if (!sourcePart || *sourcePart >= input->parts.size())
-        return fail(operation,
-                    "RVV exp relation requires its typed value-use conversion");
-      const std::string vl = partVL(operation.getResult(), partIndex);
-      const std::string &x = input->parts[*sourcePart];
-      std::string r = fresh("exp_r");
-      std::string z = fresh("exp_z");
-      std::string n = fresh("exp_n");
-      std::string b = fresh("exp_b");
-      std::string e = fresh("exp_e");
-      std::string k = fresh("exp_k");
-      std::string c = fresh("exp_c");
-      std::string u = fresh("exp_u");
-      std::string j = fresh("exp_j");
-      std::string out = fresh("exp");
-      line(type + " " + r + " = __riscv_vfmv_v_f_" + suffix +
-           "(0x1.8p23f, " + vl + ");");
-      line(type + " " + z + " = __riscv_vfmacc_vf_" + suffix + "(" + r +
-           ", 0x1.715476p+0f, " + x + ", " + vl + ");");
-      line(type + " " + n + " = __riscv_vfsub_vv_" + suffix + "(" + z +
-           ", " + r + ", " + vl + ");");
-      line(type + " " + b + " = __riscv_vfnmsac_vf_" + suffix +
-           "(__riscv_vfnmsac_vf_" + suffix + "(" + x +
-           ", 0x1.62e4p-1f, " + n + ", " + vl +
-           "), 0x1.7f7d1cp-20f, " + n + ", " + vl + ");");
-      line(unsignedType + " " + e + " = __riscv_vsll_vx_" + unsignedSuffix +
-           "(__riscv_vreinterpret_v_" + suffix + "_" + unsignedSuffix + "(" +
-           z + "), 23, " + vl + ");");
-      line(type + " " + k + " = __riscv_vreinterpret_v_" + unsignedSuffix +
-           "_" + suffix + "(__riscv_vadd_vx_" + unsignedSuffix + "(" + e +
-           ", 0x3f800000, " + vl + "));" );
-      line(maskType + " " + c + " = __riscv_vmfgt_vf_" + suffix + "_b" +
-           std::to_string(maskBits) + "(__riscv_vfabs_v_" + suffix + "(" + n +
-           ", " + vl + "), 126.0f, " + vl + ");");
-      line(type + " " + u + " = __riscv_vfmul_vv_" + suffix + "(" + b +
-           ", " + b + ", " + vl + ");");
-      line(type + " " + j + " = __riscv_vfmacc_vv_" + suffix +
-           "(__riscv_vfmul_vf_" + suffix + "(" + b +
-           ", 0x1.ffffecp-1f, " + vl + "), __riscv_vfmacc_vv_" + suffix +
-           "(__riscv_vfmacc_vf_" + suffix + "(__riscv_vfmv_v_f_" + suffix +
-           "(0x1.fffdb6p-2f, " + vl + "), 0x1.555e66p-3f, " + b + ", " + vl +
-           "), __riscv_vfmacc_vf_" + suffix + "(__riscv_vfmv_v_f_" + suffix +
-           "(0x1.573e2ep-5f, " + vl + "), 0x1.0e4020p-7f, " + b + ", " + vl +
-           "), " + u + ", " + vl + "), " + u + ", " + vl + ");");
-      line(type + " " + out + ";");
-      line("if (!__riscv_vcpop_m_b" + std::to_string(maskBits) + "(" + c +
-           ", " + vl + ")) {");
-      ++indent;
-      line(out + " = __riscv_vfmacc_vv_" + suffix + "(" + k + ", " + j +
-           ", " + k + ", " + vl + ");");
-      --indent;
-      line("} else {");
-      ++indent;
-      std::string dm = fresh("exp_dm");
-      std::string d = fresh("exp_d");
-      std::string s1 = fresh("exp_s1");
-      std::string s2 = fresh("exp_s2");
-      std::string r1 = fresh("exp_r1");
-      line(maskType + " " + dm + " = __riscv_vmfle_vf_" + suffix + "_b" +
-           std::to_string(maskBits) + "(" + n + ", 0.0f, " + vl + ");");
-      line(unsignedType + " " + d + " = __riscv_vmerge_vxm_" +
-           unsignedSuffix + "(__riscv_vmv_v_x_" + unsignedSuffix + "(0, " +
-           vl + "), 0x82000000, " + dm + ", " + vl + ");");
-      line(type + " " + s1 + " = __riscv_vreinterpret_v_" + unsignedSuffix +
-           "_" + suffix + "(__riscv_vadd_vx_" + unsignedSuffix + "(" + d +
-           ", 0x7f000000, " + vl + "));" );
-      line(type + " " + s2 + " = __riscv_vreinterpret_v_" + unsignedSuffix +
-           "_" + suffix + "(__riscv_vsub_vv_" + unsignedSuffix + "(" + e +
-           ", " + d + ", " + vl + "));" );
-      line(type + " " + r1 + " = __riscv_vmerge_vvm_" + suffix +
-           "(__riscv_vfmacc_vv_" + suffix + "(" + k + ", " + k + ", " + j +
-           ", " + vl + "), __riscv_vfmul_vv_" + suffix +
-           "(__riscv_vfmacc_vv_" + suffix + "(" + s2 + ", " + s2 + ", " + j +
-           ", " + vl + "), " + s1 + ", " + vl + "), " + c + ", " + vl +
-           ");");
-      line(out + " = __riscv_vmerge_vvm_" + suffix + "(" + r1 +
-           ", __riscv_vfmul_vv_" + suffix + "(" + s1 + ", " + s1 + ", " +
-           vl + "), __riscv_vmfgt_vf_" + suffix + "_b" +
-           std::to_string(maskBits) + "(__riscv_vfabs_v_" + suffix + "(" + n +
-           ", " + vl + "), 192.0f, " + vl + "), " + vl + ");");
-      --indent;
-      line("}");
-      result.parts.push_back(std::move(out));
-    }
-    bindings[operation.getResult()] = std::move(result);
-    return mlir::success();
-  }
+
   Binding result;
   result.kind = Binding::Kind::Vector;
   const std::string suffix = vectorSuffix(operation.getResult());

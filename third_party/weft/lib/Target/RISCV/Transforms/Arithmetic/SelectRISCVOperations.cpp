@@ -931,7 +931,7 @@ private:
         return rvvImplementation(builder, "exp-approx",
                                  riscv::vectorMathInstruction(op));
       if (op.getKind() == "exp" && riscv_internal::logicalElement(op.getResult().getType()).isF32())
-        return scalarImplementation(builder, "exp-approx", "scalar.exp-approx-f32");
+        return scalarImplementation(builder, "unary", "scalar.exp");
       return chooseScalarOrRVV("unary", scalar, vector,
                                op.getResult().getType());
     }
