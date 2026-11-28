@@ -17,6 +17,13 @@ Triton wheel. The declared Clang and OpenMP runtime can be bundled; libc and
 other platform dependencies come from the declared target environment.
 Distributors must preserve the notices required by their chosen components.
 
+## SLEEF exponential
+
+The FP32 vector exponential uses the range reduction, coefficients and binary
+scaling of SLEEF 3.6.1 `xexpf`. Copyright Naoki Shibata and contributors
+2010–2024. The [Boost Software License](licenses/SLEEF.txt) is distributed
+with the SDK. [SLEEF source](https://github.com/shibatch/sleef/blob/3.6.1/src/libm/sleefsimdsp.c#L2023-L2045)
+
 ## Adapted GGML thread execution
 
 The shared native runtime includes a compact adaptation of GGML's worker
