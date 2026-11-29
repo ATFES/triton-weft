@@ -4798,7 +4798,7 @@ private:
         auto rows = ValueRange(extents).take_front(1);
         auto reduced = weft::x86::allocateArray(b, loc, b.getF32Type(), rows);
         bool sum = rowReduction.getKind() == "add";
-        auto identity = constant(loc, b.getF32Type(), *weft::analysis::reductionIdentity(
+        auto identity = constant(loc, b.getF32Type(), weft::analysis::reductionIdentity(
               b.getF32Type(), rowReduction.getKind(), false));
         if (failed(weft::x86::forArray(b, loc, rows, [&](Value row, ValueRange) {
           Value base = arith::MulIOp::create(b, loc, row, extents.back());
@@ -4821,6 +4821,8 @@ private:
           return success();
         }))) return failure();
         bindArray(rowReduction.getResult(), reduced, loc);
+        // The producer's SSA result exists only inside the packet loop.
+        fusedPointwise.insert(&op);
         emittedPacketUsers.insert(rowReduction);
         if (sideCast) {
           bindArray(sideCast.getResult(), outputs.front(), loc);
@@ -5755,11 +5757,11 @@ private:
     bindArray(result, output, loc); return success();
   }
   LogicalResult lower(Operation &op) {
-    if (emittedPacketUsers.contains(&op)) return success();
     if (auto admit = dyn_cast<wk::AdmitOp>(op);
         admit && (selectIndexedSnapshot(admit) || selectDirectContractionView(admit)))
       return success();
-    if (failed(lowerOperation(op))) return failure();
+    if (!emittedPacketUsers.contains(&op) && failed(lowerOperation(op)))
+      return failure();
     if (!b.getInsertionBlock()) return success();
     for (Value result : op.getResults()) {
       if (!isa<wk::ValueType>(result.getType()) || valueOrigins.contains(result)) continue;
