@@ -249,9 +249,10 @@ public:
 std::unique_ptr<Pass> weft::createX86ArrayPacketPass() { return std::make_unique<PacketizeArrays>(); }
 
 FailureOr<std::pair<Value, Value>> weft::x86::reduceArrayPackets(
-    OpBuilder &b, Location loc, Value data, Value valid, Value base, Value stride,
-    Value count, Value identity, vector::CombiningKind kind, StringRef scalarOperation,
-    unsigned vectorBits, Attribute sourceScope, PacketProducer producer) {
+    OpBuilder &b, Location loc, Value data, Value valid, Value base,
+    Value stride, Value count, Value identity, vector::CombiningKind kind,
+    StringRef scalarOperation, unsigned vectorBits, Attribute sourceScope,
+    PacketProducer producer) {
   Type elem = identity.getType();
   int64_t lanes = vectorBits / elem.getIntOrFloatBitWidth();
   auto packetType = VectorType::get({lanes}, elem);
@@ -279,31 +280,43 @@ FailureOr<std::pair<Value, Value>> weft::x86::reduceArrayPackets(
       b.getNamedAttr("tail", b.getStringAttr("scalar-in-source-domain"))}));
   {
     OpBuilder::InsertionGuard guard(b); b.setInsertionPointToStart(loop.getBody());
-    SmallVector<int64_t> sequence;
-    for (int64_t lane = 0; lane < lanes; ++lane) sequence.push_back(lane);
-    Value offsets = arith::ConstantOp::create(b, loc, indexType, DenseIntElementsAttr::get(indexType, sequence));
-    auto broadcast = [&](Value value) -> Value { return vector::BroadcastOp::create(b, loc, indexType, value); };
-    Value indices = arith::AddIOp::create(b, loc, broadcast(loop.getInductionVar()), offsets);
-    indices = arith::AddIOp::create(b, loc, broadcast(base), arith::MulIOp::create(b, loc, indices, broadcast(stride)));
-    APInt step;
     Value input, active;
     if (producer) {
       auto produced = producer(loop.getInductionVar(), lanes);
-      if (failed(produced)) return failure();
+      if (failed(produced))
+        return failure();
       std::tie(input, active) = *produced;
     } else {
-    Value bytes;
-    auto byteType = VectorType::get({lanes}, b.getI8Type());
-    if (matchPattern(stride, m_ConstantInt(&step)) && step.isOne()) {
-      Value start = arith::AddIOp::create(b, loc, base, loop.getInductionVar());
-      input = vector::LoadOp::create(b, loc, packetType, data, start);
-      bytes = vector::LoadOp::create(b, loc, byteType, valid, start);
-    } else {
-      input = vector::GatherOp::create(b, loc, packetType, data, ValueRange{zero}, indices, all, initial);
-      Value fill = arith::ConstantOp::create(b, loc, byteType, b.getZeroAttr(byteType));
-      bytes = vector::GatherOp::create(b, loc, byteType, valid, ValueRange{zero}, indices, all, fill);
-    }
-    active = arith::TruncIOp::create(b, loc, maskType, bytes);
+      Value bytes;
+      APInt step;
+      auto byteType = VectorType::get({lanes}, b.getI8Type());
+      if (matchPattern(stride, m_ConstantInt(&step)) && step.isOne()) {
+        Value start =
+            arith::AddIOp::create(b, loc, base, loop.getInductionVar());
+        input = vector::LoadOp::create(b, loc, packetType, data, start);
+        bytes = vector::LoadOp::create(b, loc, byteType, valid, start);
+      } else {
+        SmallVector<int64_t> sequence;
+        for (int64_t lane = 0; lane < lanes; ++lane)
+          sequence.push_back(lane);
+        Value offsets = arith::ConstantOp::create(
+            b, loc, indexType, DenseIntElementsAttr::get(indexType, sequence));
+        auto broadcast = [&](Value value) -> Value {
+          return vector::BroadcastOp::create(b, loc, indexType, value);
+        };
+        Value indices = arith::AddIOp::create(
+            b, loc, broadcast(loop.getInductionVar()), offsets);
+        indices = arith::AddIOp::create(
+            b, loc, broadcast(base),
+            arith::MulIOp::create(b, loc, indices, broadcast(stride)));
+        input = vector::GatherOp::create(
+            b, loc, packetType, data, ValueRange{zero}, indices, all, initial);
+        Value fill = arith::ConstantOp::create(b, loc, byteType,
+                                               b.getZeroAttr(byteType));
+        bytes = vector::GatherOp::create(b, loc, byteType, valid,
+                                         ValueRange{zero}, indices, all, fill);
+      }
+      active = arith::TruncIOp::create(b, loc, maskType, bytes);
     }
     input = arith::SelectOp::create(b, loc, active, input, initial);
     Value combined = apply(loop.getRegionIterArgs()[0], input);
@@ -320,13 +333,16 @@ FailureOr<std::pair<Value, Value>> weft::x86::reduceArrayPackets(
   }
   {
     OpBuilder::InsertionGuard guard(b); b.setInsertionPointToStart(tail.getBody());
-    Value index = arith::AddIOp::create(b, loc, base, arith::MulIOp::create(b, loc, tail.getInductionVar(), stride));
     Value input, active;
     if (producer) {
       auto produced = producer(tail.getInductionVar(), 1);
-      if (failed(produced)) return failure();
+      if (failed(produced))
+        return failure();
       std::tie(input, active) = *produced;
     } else {
+      Value index = arith::AddIOp::create(
+          b, loc, base,
+          arith::MulIOp::create(b, loc, tail.getInductionVar(), stride));
       Value byte = memref::LoadOp::create(b, loc, valid, index);
       active = arith::TruncIOp::create(b, loc, b.getI1Type(), byte);
       input = memref::LoadOp::create(b, loc, data, index);
