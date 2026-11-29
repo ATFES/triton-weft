@@ -46,6 +46,8 @@ _ONEDNN_BRGEMM_SHIM = r'''
 #include <unistd.h>
 #endif
 #include <oneapi/dnnl/dnnl_ukernel.h>
+#include <oneapi/dnnl/dnnl.h>
+#include <pthread.h>
 
 static _Thread_local int __weft_tls_status = 0;
 static _Thread_local char __weft_tls_error[512];
@@ -107,6 +109,64 @@ struct __weft_brgemm_entry {
   uint64_t stamp;
   int valid;
 };
+
+/* Prefix lengths are runtime dimensions. A small thread-local cache alone
+ * repeatedly generated the same kernels on different OpenMP workers.
+ * Published plans are immutable until their owning task library unloads. */
+struct __weft_shared_brg {
+  struct __weft_brgemm_entry plan;
+  struct __weft_shared_brg *next;
+};
+enum { WEFT_BRG_BUCKETS = 256 };
+static struct __weft_shared_brg *__weft_brg_buckets[WEFT_BRG_BUCKETS];
+static pthread_mutex_t __weft_brg_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int __weft_brg_capacity = -1;
+static int __weft_brg_count;
+
+static int __weft_same_brg(const struct __weft_brgemm_entry *a, const struct __weft_brgemm_entry *b) {
+  return a->M == b->M && a->N == b->N && a->K == b->K && a->lda == b->lda &&
+         a->ldb == b->ldb && a->ldc == b->ldc && a->dt_a == b->dt_a &&
+         a->dt_b == b->dt_b && a->dt_c == b->dt_c && a->add_c == b->add_c;
+}
+static struct __weft_brgemm_entry *__weft_find_brg(size_t bucket, const struct __weft_brgemm_entry *key) {
+  struct __weft_shared_brg *n = __atomic_load_n(&__weft_brg_buckets[bucket], __ATOMIC_ACQUIRE);
+  for (; n; n = n->next)
+    if (__weft_same_brg(&n->plan, key)) return &n->plan;
+  return NULL;
+}
+static struct __weft_brgemm_entry *__weft_publish_brg(size_t bucket, struct __weft_brgemm_entry *entry) {
+  pthread_mutex_lock(&__weft_brg_mutex);
+  struct __weft_brgemm_entry *hit = __weft_find_brg(bucket, entry);
+  if (hit) {
+    dnnl_brgemm_destroy(entry->brg);
+  } else {
+    if (__weft_brg_capacity < 0 && dnnl_get_primitive_cache_capacity(&__weft_brg_capacity) != dnnl_success)
+      __weft_brg_capacity = 0;
+    if (__weft_brg_count < __weft_brg_capacity) {
+      struct __weft_shared_brg *n = malloc(sizeof(*n));
+      if (n) {
+        n->plan = *entry;
+        n->next = __weft_brg_buckets[bucket];
+        __atomic_store_n(&__weft_brg_buckets[bucket], n, __ATOMIC_RELEASE);
+        ++__weft_brg_count;
+        hit = &n->plan;
+      }
+    }
+  }
+  pthread_mutex_unlock(&__weft_brg_mutex);
+  return hit;
+}
+__attribute__((destructor)) static void __weft_drop_brg_cache(void) {
+  for (size_t i = 0; i < WEFT_BRG_BUCKETS; ++i) {
+    struct __weft_shared_brg *n = __weft_brg_buckets[i];
+    while (n) {
+      struct __weft_shared_brg *next = n->next;
+      dnnl_brgemm_destroy(n->plan.brg);
+      free(n);
+      n = next;
+    }
+  }
+}
 
 static inline int __weft_map_dnnl_dt(int32_t code, dnnl_data_type_t *out) {
   switch (code) {
@@ -187,11 +247,16 @@ void __weft_onednn_brgemm_execute(
   h ^= (uint64_t)ldc * 6364136223846793005ull;
   h ^= (uint64_t)((dt_a & 15) | ((dt_b & 15) << 4) | ((dt_c & 15) << 8) | ((add_c & 1) << 12));
 
-  struct __weft_brgemm_entry *hit = NULL;
-  size_t base = (size_t)((h >> 32) ^ h) & (CACHE_SLOTS - 1);
+  struct __weft_brgemm_entry key = {
+      .M=M, .N=N, .K=K, .lda=lda, .ldb=ldb, .ldc=ldc,
+      .dt_a=dt_a, .dt_b=dt_b, .dt_c=dt_c, .add_c=add_c};
+  size_t hash = (size_t)((h >> 32) ^ h);
+  size_t bucket = hash & (WEFT_BRG_BUCKETS - 1);
+  struct __weft_brgemm_entry *hit = __weft_find_brg(bucket, &key);
+  size_t base = hash & (CACHE_SLOTS - 1);
   size_t victim = base;
   uint64_t oldest = UINT64_MAX;
-  for (size_t probe = 0; probe < 8; ++probe) {
+  for (size_t probe = 0; !hit && probe < 8; ++probe) {
     size_t slot = (base + probe) & (CACHE_SLOTS - 1);
     struct __weft_brgemm_entry *e = &cache[slot];
     if (!e->valid) {
@@ -199,9 +264,8 @@ void __weft_onednn_brgemm_execute(
       oldest = 0;
       break;
     }
-    if (e->M == M && e->N == N && e->K == K &&
-        e->lda == lda && e->ldb == ldb && e->ldc == ldc &&
-        e->dt_a == dt_a && e->dt_b == dt_b && e->dt_c == dt_c && e->add_c == add_c) {
+    if (__weft_same_brg(e, &key)) {
+      e->stamp = ++clock_tick;
       hit = e;
       break;
     }
@@ -259,22 +323,22 @@ void __weft_onednn_brgemm_execute(
                           "Weft oneDNN BRGeMM scratchpad query failed (dnnl_status=%d)", (int)st);
       return;
     }
-    struct __weft_brgemm_entry *e = &cache[victim];
-    if (e->valid && e->brg) {
-      if (__weft_active_hw_brg == (const void *)e->brg) {
-        weft_kernel_release_hw_context();
+    key.brg = brg;
+    key.scratch_bytes = sz;
+    key.valid = 1;
+    hit = __weft_publish_brg(bucket, &key);
+    if (!hit) {
+      struct __weft_brgemm_entry *e = &cache[victim];
+      if (e->valid) {
+        if (__weft_active_hw_brg == (const void *)e->brg)
+          weft_kernel_release_hw_context();
+        dnnl_brgemm_destroy(e->brg);
       }
-      dnnl_brgemm_destroy(e->brg);
+      *e = key;
+      e->stamp = ++clock_tick;
+      hit = e;
     }
-    e->M = M; e->N = N; e->K = K;
-    e->lda = lda; e->ldb = ldb; e->ldc = ldc;
-    e->dt_a = dt_a; e->dt_b = dt_b; e->dt_c = dt_c; e->add_c = add_c;
-    e->brg = brg;
-    e->scratch_bytes = sz;
-    e->valid = 1;
-    hit = e;
   }
-  hit->stamp = ++clock_tick;
 
   if (hit->scratch_bytes > scratch_cap) {
     size_t next_cap = ((hit->scratch_bytes + 4095u) / 4096u) * 4096u;
