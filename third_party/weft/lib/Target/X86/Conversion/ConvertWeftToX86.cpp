@@ -1,4 +1,5 @@
 #include "Weft/Target/X86/X86Compiler.h"
+#include "Weft/Dialect/Kernel/IR/ShapeBindings.h"
 #include "Weft/Dialect/Kernel/Transforms/SourceSpecialization.h"
 #include "Weft/Analysis/LogicalAxes.h"
 #include "Weft/Analysis/IntegerFacts.h"
@@ -4538,14 +4539,12 @@ private:
   llvm::SmallPtrSet<Operation *, 16> fusedPointwise;
   bool packetPointwise(Operation &op) {
     if (!isa<wk::UnaryOp, wk::BinaryOp, wk::SelectOp, wk::CompareOp,
-             wk::CastOp>(op) ||
+             wk::CastOp, wk::BitcastOp, wk::NewOp>(op) ||
         op.getNumResults() != 1 || !arrayValue(op.getResult(0).getType()))
       return false;
     auto result = op.getResult(0);
     auto dims = shape(result.getType()), ids = axes(result.getType());
-    if (dims.size() != 2 ||
-        !llvm::all_of(dims, [](int64_t n) { return n > 0; }) ||
-        !element(result.getType()).isIntOrFloat())
+    if (dims.size() != 2 || !element(result.getType()).isIntOrFloat())
       return false;
     for (Value v : op.getOperands()) {
       if (!element(v.getType()).isIntOrFloat() || packedType(v.getType()))
@@ -4559,8 +4558,46 @@ private:
         auto it = llvm::find(ids, id);
         if (it == ids.end() || dims[it - ids.begin()] != n)
           return false;
+        if (n < -static_cast<int64_t>(shapeSymbols.size())) {
+          auto *def = v.getDefiningOp();
+          if (!def || weft::localShapeExtent<wk::LocalShapeOp>(def, -n) !=
+                          weft::localShapeExtent<wk::LocalShapeOp>(&op, -n))
+            return false;
+        }
       }
     }
+    return true;
+  }
+  // Sink a pointwise DAG only when all paths converge on one consumer. A
+  // shared subexpression then stays in the same packet's registers.
+  DenseMap<Operation *, Operation *> packetSinks;
+  Operation *packetSink(Operation &op) {
+    if (auto it = packetSinks.find(&op); it != packetSinks.end())
+      return it->second;
+    Operation *sink = nullptr;
+    Value value = op.getResult(0);
+    for (Operation *user : value.getUsers()) {
+      if (user->getBlock() != op.getBlock() || !packetPointwise(*user) ||
+          privateArrayScales.count(&op) ||
+          shape(user->getResult(0).getType()) != shape(value.getType()) ||
+          axes(user->getResult(0).getType()) != axes(value.getType()) ||
+          !isSafeToSinkPast(op, *user)) {
+        sink = &op;
+        break;
+      }
+      auto *next = packetSink(*user);
+      if (sink && sink != next) {
+        sink = &op;
+        break;
+      }
+      sink = next;
+    }
+    return packetSinks[&op] = sink ? sink : &op;
+  }
+  bool isSafeToSinkPast(Operation &op, Operation &user) {
+    for (auto *mid = op.getNextNode(); mid != &user; mid = mid->getNextNode())
+      if (!mid || !isMemoryEffectFree(mid))
+        return false;
     return true;
   }
   FailureOr<SmallVector<Value>> scalarOperation(Operation &op,
@@ -4600,23 +4637,9 @@ private:
     Value domain = op.getNumResults() ? op.getResult(0) : op.getOperand(3);
     auto extents = arrayExtents(domain, loc); auto ids = axes(domain.getType());
     bool packets = packetPointwise(op);
-    if (packets && domain.hasOneUse() && !privateArrayScales.count(&op)) {
-      Operation *next = *domain.getUsers().begin();
-      if (next->getBlock() == op.getBlock() && packetPointwise(*next) &&
-          shape(next->getResult(0).getType()) == shape(domain.getType()) &&
-          axes(next->getResult(0).getType()) == ids) {
-        bool safe = true;
-        for (auto *mid = op.getNextNode(); mid != next;
-             mid = mid->getNextNode())
-          if (!mid || !isMemoryEffectFree(mid)) {
-            safe = false;
-            break;
-          }
-        if (safe) {
-          fusedPointwise.insert(&op);
-          return success();
-        }
-      }
+    if (packets && packetSink(op) != &op) {
+      fusedPointwise.insert(&op);
+      return success();
     }
     SmallVector<weft::x86::ArrayStorage> outputs;
     if (Value carry = privateArrayScales.lookup(&op)) {
@@ -4629,7 +4652,10 @@ private:
     if (packets) {
       DenseMap<Value, std::pair<Value, Value>> leaves;
       unsigned bits = element(domain.getType()).getIntOrFloatBitWidth();
+      llvm::SmallPtrSet<Operation *, 16> collected;
       auto collect = [&](auto &self, Operation &node) -> void {
+        if (!collected.insert(&node).second)
+          return;
         for (Value v : node.getOperands()) {
           if (fusedPointwise.contains(v.getDefiningOp())) {
             self(self, *v.getDefiningOp());
@@ -4673,8 +4699,11 @@ private:
                               ? coordinate
                               : Value(vector::ExtractOp::create(
                                     b, loc, coordinate, ArrayRef<int64_t>{0})));
+        DenseMap<Operation *, SmallVector<Value>> computed;
         auto emit = [&](auto &self,
                         Operation &node) -> FailureOr<SmallVector<Value>> {
+          if (auto found = computed.find(&node); found != computed.end())
+            return found->second;
           SmallVector<Value> data, masks;
           for (Value v : node.getOperands()) {
             if (fusedPointwise.contains(v.getDefiningOp())) {
@@ -4724,7 +4753,10 @@ private:
                   m);
             masks.push_back(m);
           }
-          return scalarOperation(node, data, masks, lanes);
+          auto result = scalarOperation(node, data, masks, lanes);
+          if (succeeded(result))
+            computed[&node] = *result;
+          return result;
         };
         auto result = emit(emit, op);
         if (failed(result))

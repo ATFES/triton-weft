@@ -20,6 +20,11 @@ mlir::LogicalResult IotaOp::verify() {
       (element && element.isSigned()) || result.getShape().size() != 1 ||
       result.getAxisIds().size() != 1)
     return emitOpError("iota produces one unsigned integer or index logical axis");
+  if (getLimit()) {
+    return getStart() == 0 && getEnd() == -1 && result.getShape()[0] < 0 &&
+                   weft::localShapeExtent<LocalShapeOp>(*this, -result.getShape()[0]) == getLimit()
+               ? mlir::success() : emitOpError("dynamic iota requires its bound local extent");
+  }
   if (getEnd() <= getStart() || result.getShape()[0] != getEnd() - getStart())
     return emitOpError("iota shape must equal its positive [start, end) extent");
   return mlir::success();

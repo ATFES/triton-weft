@@ -220,7 +220,7 @@ def WeftKernel_ConstantOp : WeftKernel_Op<"constant", [Pure]> {
 }
 
 def WeftKernel_IotaOp : WeftKernel_Op<"iota", [Pure]> {
-  let arguments = (ins I64Attr:$start, I64Attr:$end);
+  let arguments = (ins Optional<Index>:$limit, I64Attr:$start, I64Attr:$end);
   let results = (outs WeftKernel_ValueType:$result);
   let hasVerifier = 1;
 }

@@ -164,6 +164,55 @@ mlir::LogicalResult ExtentOp::verify() {
   return mlir::success();
 }
 
+bool weft::kernel::extentIsMultipleOf(mlir::Operation &op, int64_t dimension, int64_t factor) {
+  using namespace mlir;
+  if (dimension >= 0)
+    return dimension % factor == 0;
+
+  auto kernel = op.getParentOfType<KernelOp>();
+  Value local = weft::localShapeExtent<LocalShapeOp>(&op, -dimension);
+  auto matchesExtent = [&](Value v) {
+    if (local && (v == local || v == local.getDefiningOp<LocalShapeOp>().getExtent()))
+      return true;
+    auto symbol = v.getDefiningOp<SymbolOp>();
+    return symbol && symbol.getKind() == "shape" && kernel &&
+           -dimension <= static_cast<int64_t>(kernel.getShapeSymbols().size()) &&
+           cast<StringAttr>(kernel.getShapeSymbols()[-dimension - 1]).getValue() == symbol.getName();
+  };
+  // Facts about data lanes or an unrelated multiple in this block do not
+  // constrain the length of the contraction's reduction axis.
+  for (Operation *scope = &op; scope && scope != kernel.getOperation();
+       scope = scope->getParentOp()) {
+    for (Operation *prev = scope->getPrevNode(); prev; prev = prev->getPrevNode()) {
+      if (auto fact = dyn_cast<ValueFactOp>(prev)) {
+        if (fact.getKind() == "divisibility" && fact.getInputs().size() == 1 &&
+            matchesExtent(fact.getInputs().front()) && fact.getValues().front() % factor == 0)
+          return true;
+      }
+      auto assume = dyn_cast<AssumeOp>(prev);
+      auto cmp = assume ? assume.getCondition().getDefiningOp<CompareOp>() : CompareOp{};
+      if (!cmp || cmp.getPredicate() != "eq")
+        continue;
+      auto literal = [](Value value) -> IntegerAttr {
+        if (auto c = value.getDefiningOp<ConstantOp>())
+          return dyn_cast<IntegerAttr>(c.getValue());
+        if (auto c = value.getDefiningOp<arith::ConstantOp>())
+          return dyn_cast<IntegerAttr>(c.getValue());
+        return {};
+      };
+      auto zero = literal(cmp.getRhs());
+      auto rem = cmp.getLhs().getDefiningOp<BinaryOp>();
+      if (zero && zero.getValue().isZero() && rem && rem.getKind() == "mod" &&
+          matchesExtent(rem.getLhs())) {
+        auto divisor = literal(rem.getRhs());
+        if (divisor && divisor.getInt() > 0 && divisor.getInt() % factor == 0)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 mlir::LogicalResult ReshapeOp::verify() {
   ValueType input = getInput().getType();
   ValueType result = getResult().getType();
@@ -175,7 +224,22 @@ mlir::LogicalResult ReshapeOp::verify() {
                     llvm::equal(getOrder(), input.getAxisIds().asArrayRef());
   bool unitProjection = isUnitAxisProjection(input.getShape(), input.getAxisIds(),
       result.getShape(), result.getAxisIds(), getOrder());
-  if (!axisRename && !unitProjection && (!inputCount || !resultCount || *inputCount != *resultCount))
+  auto inShape = input.getShape().asArrayRef(), outShape = result.getShape().asArrayRef();
+  bool split = false;
+  if (!inShape.empty() && outShape.size() == inShape.size() + 1 &&
+      inShape.drop_back() == outShape.drop_back(2) &&
+      llvm::equal(getOrder(), input.getAxisIds().asArrayRef()) &&
+      inShape.back() < 0 && outShape[outShape.size()-2] < 0 && outShape.back() > 0) {
+    auto full = weft::localShapeExtent<LocalShapeOp>(*this, -inShape.back());
+    auto part = weft::localShapeExtent<LocalShapeOp>(*this, -outShape[outShape.size()-2]);
+    auto bound = part ? part.getDefiningOp<LocalShapeOp>().getExtent() : mlir::Value{};
+    auto quotient = bound ? bound.getDefiningOp<BinaryOp>() : BinaryOp{};
+    auto divisor = quotient ? quotient.getRhs().getDefiningOp<mlir::arith::ConstantIndexOp>() : mlir::arith::ConstantIndexOp{};
+    split = full && quotient && quotient.getKind() == "div" && quotient.getLhs() == full &&
+            divisor && divisor.value() == outShape.back() &&
+            extentIsMultipleOf(*getOperation(), inShape.back(), outShape.back());
+  }
+  if (!axisRename && !unitProjection && !split && (!inputCount || !resultCount || *inputCount != *resultCount))
     return emitOpError(
         "reshape requires equal static element counts, an ordered shape rename, or a unit-axis projection");
   auto order = getOrder();

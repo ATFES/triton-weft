@@ -42,6 +42,7 @@ public:
       final { return "weft.local-shape-binding"; }
 };
 
+bool extentIsMultipleOf(mlir::Operation &op, int64_t dimension, int64_t factor);
 bool isUnitAxisProjection(llvm::ArrayRef<int64_t> inputShape,
                           llvm::ArrayRef<int64_t> inputAxes,
                           llvm::ArrayRef<int64_t> resultShape,
