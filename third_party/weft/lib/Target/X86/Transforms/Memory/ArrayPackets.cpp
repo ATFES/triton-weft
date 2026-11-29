@@ -248,10 +248,10 @@ public:
 } // namespace
 std::unique_ptr<Pass> weft::createX86ArrayPacketPass() { return std::make_unique<PacketizeArrays>(); }
 
-std::pair<Value, Value> weft::x86::reduceArrayPackets(
+FailureOr<std::pair<Value, Value>> weft::x86::reduceArrayPackets(
     OpBuilder &b, Location loc, Value data, Value valid, Value base, Value stride,
     Value count, Value identity, vector::CombiningKind kind, StringRef scalarOperation,
-    unsigned vectorBits, Attribute sourceScope) {
+    unsigned vectorBits, Attribute sourceScope, PacketProducer producer) {
   Type elem = identity.getType();
   int64_t lanes = vectorBits / elem.getIntOrFloatBitWidth();
   auto packetType = VectorType::get({lanes}, elem);
@@ -286,7 +286,13 @@ std::pair<Value, Value> weft::x86::reduceArrayPackets(
     Value indices = arith::AddIOp::create(b, loc, broadcast(loop.getInductionVar()), offsets);
     indices = arith::AddIOp::create(b, loc, broadcast(base), arith::MulIOp::create(b, loc, indices, broadcast(stride)));
     APInt step;
-    Value input, bytes;
+    Value input, active;
+    if (producer) {
+      auto produced = producer(loop.getInductionVar(), lanes);
+      if (failed(produced)) return failure();
+      std::tie(input, active) = *produced;
+    } else {
+    Value bytes;
     auto byteType = VectorType::get({lanes}, b.getI8Type());
     if (matchPattern(stride, m_ConstantInt(&step)) && step.isOne()) {
       Value start = arith::AddIOp::create(b, loc, base, loop.getInductionVar());
@@ -297,7 +303,8 @@ std::pair<Value, Value> weft::x86::reduceArrayPackets(
       Value fill = arith::ConstantOp::create(b, loc, byteType, b.getZeroAttr(byteType));
       bytes = vector::GatherOp::create(b, loc, byteType, valid, ValueRange{zero}, indices, all, fill);
     }
-    Value active = arith::TruncIOp::create(b, loc, maskType, bytes);
+    active = arith::TruncIOp::create(b, loc, maskType, bytes);
+    }
     input = arith::SelectOp::create(b, loc, active, input, initial);
     Value combined = apply(loop.getRegionIterArgs()[0], input);
     Value any = arith::OrIOp::create(b, loc, loop.getRegionIterArgs()[1], active);
@@ -314,12 +321,19 @@ std::pair<Value, Value> weft::x86::reduceArrayPackets(
   {
     OpBuilder::InsertionGuard guard(b); b.setInsertionPointToStart(tail.getBody());
     Value index = arith::AddIOp::create(b, loc, base, arith::MulIOp::create(b, loc, tail.getInductionVar(), stride));
-    Value byte = memref::LoadOp::create(b, loc, valid, index);
-    Value active = arith::TruncIOp::create(b, loc, b.getI1Type(), byte);
-    Value input = memref::LoadOp::create(b, loc, data, index);
+    Value input, active;
+    if (producer) {
+      auto produced = producer(tail.getInductionVar(), 1);
+      if (failed(produced)) return failure();
+      std::tie(input, active) = *produced;
+    } else {
+      Value byte = memref::LoadOp::create(b, loc, valid, index);
+      active = arith::TruncIOp::create(b, loc, b.getI1Type(), byte);
+      input = memref::LoadOp::create(b, loc, data, index);
+    }
     input = arith::SelectOp::create(b, loc, active, input, identity);
     scf::YieldOp::create(b, loc, ValueRange{apply(tail.getRegionIterArgs()[0], input),
         arith::OrIOp::create(b, loc, tail.getRegionIterArgs()[1], active)});
   }
-  return {tail.getResult(0), tail.getResult(1)};
+  return std::make_pair(tail.getResult(0), tail.getResult(1));
 }

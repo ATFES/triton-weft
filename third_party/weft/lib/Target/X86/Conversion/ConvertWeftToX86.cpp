@@ -4632,6 +4632,7 @@ private:
     for (Value value : clone->getResults()) { result.push_back(mapped(value)); result.push_back(valid(value, op.getLoc())); }
     return result;
   }
+  llvm::SmallPtrSet<Operation *, 8> emittedPacketUsers;
   LogicalResult arrayPointwise(Operation &op) {
     Location loc = op.getLoc();
     Value domain = op.getNumResults() ? op.getResult(0) : op.getOperand(3);
@@ -4641,8 +4642,32 @@ private:
       fusedPointwise.insert(&op);
       return success();
     }
+    wk::ReduceOp rowReduction;
+    wk::CastOp sideCast;
+    if (packets && element(domain.getType()).isF32() && !privateArrayScales.count(&op)) {
+      for (Operation *user : domain.getUsers()) {
+        if (user->getBlock() != op.getBlock() || !isSafeToSinkPast(op, *user)) {
+          rowReduction = {};
+          break;
+        }
+        if (auto reduce = dyn_cast<wk::ReduceOp>(user);
+            reduce && !rowReduction && reduce.getAxis() == 1 &&
+            (reduce.getKind() == "add" || reduce.getKind() == "max")) {
+          rowReduction = reduce;
+        } else if (auto cast = dyn_cast<wk::CastOp>(user);
+                   cast && !sideCast && element(cast.getResult().getType()).isBF16()) {
+          sideCast = cast;
+        } else {
+          rowReduction = {};
+          break;
+        }
+      }
+    }
     SmallVector<weft::x86::ArrayStorage> outputs;
-    if (Value carry = privateArrayScales.lookup(&op)) {
+    if (rowReduction) {
+      if (sideCast)
+        outputs.push_back(weft::x86::allocateArray(b, loc, scalar(sideCast.getResult().getType()), extents));
+    } else if (Value carry = privateArrayScales.lookup(&op)) {
       outputs.push_back({mapped(carry), valid(carry, loc), extents});
     } else {
       for (Value result : op.getResults())
@@ -4691,14 +4716,8 @@ private:
         }
       };
       collect(collect, op);
-      auto compute = [&](Value linear, ValueRange coordinates,
-                         int64_t lanes) -> LogicalResult {
-        SmallVector<Value> first;
-        for (Value coordinate : coordinates)
-          first.push_back(lanes == 1
-                              ? coordinate
-                              : Value(vector::ExtractOp::create(
-                                    b, loc, coordinate, ArrayRef<int64_t>{0})));
+      auto evaluate = [&](Value linear, ValueRange first,
+                          int64_t lanes) -> FailureOr<SmallVector<Value>> {
         DenseMap<Operation *, SmallVector<Value>> computed;
         auto emit = [&](auto &self,
                         Operation &node) -> FailureOr<SmallVector<Value>> {
@@ -4758,9 +4777,10 @@ private:
             computed[&node] = *result;
           return result;
         };
-        auto result = emit(emit, op);
-        if (failed(result))
-          return failure();
+        return emit(emit, op);
+      };
+      auto store = [&](Value linear, int64_t lanes, FailureOr<SmallVector<Value>> result) -> LogicalResult {
+        if (failed(result)) return failure();
         if (lanes == 1) {
           memref::StoreOp::create(b, loc, (*result)[0], outputs[0].data,
                                   linear);
@@ -4773,6 +4793,46 @@ private:
           vector::StoreOp::create(b, loc, bytes, outputs[0].valid, linear);
         }
         return success();
+      };
+      if (rowReduction) {
+        auto rows = ValueRange(extents).take_front(1);
+        auto reduced = weft::x86::allocateArray(b, loc, b.getF32Type(), rows);
+        bool sum = rowReduction.getKind() == "add";
+        auto identity = constant(loc, b.getF32Type(), *weft::analysis::reductionIdentity(
+              b.getF32Type(), rowReduction.getKind(), false));
+        if (failed(weft::x86::forArray(b, loc, rows, [&](Value row, ValueRange) {
+          Value base = arith::MulIOp::create(b, loc, row, extents.back());
+          auto producer = [&](Value col, int64_t lanes) -> FailureOr<std::pair<Value, Value>> {
+            Value index = arith::AddIOp::create(b, loc, base, col);
+            auto pair = evaluate(index, ValueRange{row, col}, lanes);
+            if (failed(pair)) return failure();
+            if (sideCast && failed(store(index, lanes, scalarOperation(*sideCast, {(*pair)[0]}, {(*pair)[1]}, lanes))))
+              return failure();
+            return std::make_pair((*pair)[0], (*pair)[1]);
+          };
+          auto combined = weft::x86::reduceArrayPackets(
+              b, loc, {}, {}, base, indexConstant(loc, 1), extents.back(), identity,
+              sum ? vector::CombiningKind::ADD : vector::CombiningKind::MAXNUMF,
+              sum ? "arith.addf" : "arith.maxnumf", target.vectorBits,
+              arrayScope(*rowReduction), producer);
+          if (failed(combined)) return failure();
+          memref::StoreOp::create(b, loc, combined->first, reduced.data, row);
+          storeArrayMask(loc, combined->second, reduced.valid, row);
+          return success();
+        }))) return failure();
+        bindArray(rowReduction.getResult(), reduced, loc);
+        emittedPacketUsers.insert(rowReduction);
+        if (sideCast) {
+          bindArray(sideCast.getResult(), outputs.front(), loc);
+          emittedPacketUsers.insert(sideCast);
+        }
+        return success();
+      }
+      auto compute = [&](Value linear, ValueRange coords, int64_t lanes) {
+        SmallVector<Value> first;
+        for (Value c : coords)
+          first.push_back(lanes == 1 ? c : Value(vector::ExtractOp::create(b, loc, c, ArrayRef<int64_t>{0})));
+        return store(linear, lanes, evaluate(linear, first, lanes));
       };
       if (failed(weft::x86::forArrayPackets(
               b, loc, extents, target.vectorBits / std::max(8u, bits),
@@ -4991,14 +5051,18 @@ private:
     // A closed reduction with no surviving axis is already a scalar SSA pair.
     // Materializing a one-element payload/mask array adds no source lifetime.
     if (packetReduction && outputShape.empty()) {
-      auto [value, active] = reducePacket({});
+      auto reduced = reducePacket({});
+      if (failed(reduced)) return failure();
+      auto [value, active] = *reduced;
       values.map(op.getResult(), value); masks[op.getResult()] = active;
       return success();
     }
     auto output = weft::x86::allocateArray(b, loc, elem, outputShape);
     if (failed(weft::x86::forArray(b, loc, outputShape, [&](Value outputIndex, ValueRange coordinates) {
       if (packetReduction) {
-        auto [value, active] = reducePacket(coordinates);
+        auto reduced = reducePacket(coordinates);
+        if (failed(reduced)) return failure();
+        auto [value, active] = *reduced;
         memref::StoreOp::create(b, loc, value, output.data, outputIndex);
         storeArrayMask(loc, active, output.valid, outputIndex);
         return success();
@@ -5691,6 +5755,7 @@ private:
     bindArray(result, output, loc); return success();
   }
   LogicalResult lower(Operation &op) {
+    if (emittedPacketUsers.contains(&op)) return success();
     if (auto admit = dyn_cast<wk::AdmitOp>(op);
         admit && (selectIndexedSnapshot(admit) || selectDirectContractionView(admit)))
       return success();

@@ -6,10 +6,12 @@
 namespace weft::x86 {
 // The input is an owned scalar array. Only the physical reduction partials
 // change; validity, element type and the original reduction boundary are kept.
-std::pair<mlir::Value, mlir::Value> reduceArrayPackets(
+using PacketProducer = llvm::function_ref<mlir::FailureOr<std::pair<mlir::Value, mlir::Value>>(
+    mlir::Value column, int64_t lanes)>;
+mlir::FailureOr<std::pair<mlir::Value, mlir::Value>> reduceArrayPackets(
     mlir::OpBuilder &b, mlir::Location loc, mlir::Value data, mlir::Value valid,
     mlir::Value base, mlir::Value stride, mlir::Value count, mlir::Value identity,
     mlir::vector::CombiningKind kind, llvm::StringRef scalarOperation, unsigned vectorBits,
-    mlir::Attribute sourceScope);
+    mlir::Attribute sourceScope, PacketProducer producer = nullptr);
 }
 #endif
