@@ -200,7 +200,8 @@ void packTransposedWords(OpBuilder &b, Location loc,
   Value k = arith::MulIOp::create(b, loc, kg.getInductionVar(), group);
   auto ng = scf::ForOp::create(b, loc, zero, nCols, step);
   b.setInsertionPointToStart(ng.getBody());
-  auto words = VectorType::get({lanes}, b.getI32Type());
+  auto words = VectorType::get(
+      {lanes}, b.getIntegerType(pack * element.getIntOrFloatBitWidth()));
   auto elements = VectorType::get({lanes * pack}, element);
   SmallVector<Value> rows;
   for (int64_t row = 0; row < lanes; ++row) {
@@ -527,6 +528,28 @@ LogicalResult materializeOneDNNBrgemm(
         auto allocB = memref::AllocOp::create(
             b, loc, MemRefType::get({ShapedType::kDynamic}, targetBType), countB);
         allocB->setAttr("alignment", b.getI64IntegerAttr(64));
+        OpBuilder::InsertionGuard packGuard(b);
+        if (rhs.view && !geom.vectorRight && !geom.packed3D &&
+            !geom.rightReductionFirst && rhs.logicalElement == targetBType) {
+          const auto &v = *rhs.view;
+          int64_t width = std::min<int64_t>(16, target.vectorBits / 32);
+          if (width >= 4 && llvm::isPowerOf2_64(width)) {
+            auto divisible = [&](Value n) {
+              return arith::CmpIOp::create(
+                  b, loc, arith::CmpIPredicate::eq,
+                  arith::RemUIOp::create(b, loc, n, idx(b, loc, width)), zeroIdx);
+            };
+            Value full = arith::AndIOp::create(b, loc, divisible(K), divisible(N));
+            auto contiguous = arith::CmpIOp::create(
+                b, loc, arith::CmpIPredicate::eq, v.strides[1], oneIdx);
+            auto tiled = scf::IfOp::create(b, loc, TypeRange{},
+                arith::AndIOp::create(b, loc, full, contiguous), true);
+            b.setInsertionPointToStart(tiled.thenBlock());
+            packTransposedWords(b, loc, v, v.strides[0], allocB, targetBType, 1,
+                                width, K, N);
+            b.setInsertionPointToStart(tiled.elseBlock());
+          }
+        }
         auto kLoop = scf::ForOp::create(b, loc, zeroIdx, K, oneIdx);
         {
           OpBuilder::InsertionGuard kg(b);
