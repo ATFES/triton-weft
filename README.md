@@ -22,10 +22,11 @@ matrix instructions for **x86 and RISC-V**.
 *One operator admits different implementations. Weft expresses the selected
 organization in source; its compiler maps that organization to the CPU.*
 
-Triton–Weft implements this model by extending Triton. Programs use
-`@triton.jit(model="weft")` and the familiar `kernel[grid](...)` interface, with
-configuration, autotuning, caching and native export. The installed
-`triton.kernels.weft` library includes dense and quantized projections,
+Triton–Weft implements this model in its own `triton_weft` namespace so CPU
+`triton-weft` and upstream GPU `triton` coexist in the same virtual environment.
+Programs use `@triton_weft.jit(model="weft")` and the familiar `kernel[grid](...)`
+interface, with configuration, autotuning, caching and native export. The installed
+`triton_weft.kernels.weft` library includes dense and quantized projections,
 normalization, online attention, streaming statistics and stateful model
 components, together with reusable formats and numerical helpers.
 
@@ -36,9 +37,10 @@ control, source reuse and complete llama.cpp inference. **[Triton–Weft Bench](
 provides the workloads, references, reproduction commands and
 [complete paper figure gallery](https://tianchen-ai.github.io/triton-weft-bench/paper/gallery/).
 
-Weft's release is **1.0.0**, based on upstream Triton **3.8.0**. The distribution
-is **`triton==3.8.0+weft.1.0.0`**. `triton.__weft_version__` identifies Weft;
-`triton.__version__` preserves the upstream base identity.
+The PyPI distributions are **`triton-weft==0.2.0`** and **`weft-core==0.2.0`**
+(`manylinux_2_28_x86_64` for CPython 3.10–3.13 and `manylinux_2_38_riscv64` for
+CPython 3.10–3.11, based on upstream Triton **3.8.0**); `triton_weft.__version__`
+and `weft_core.__version__` report the installed release.
 
 ## Performance, control and reuse
 
@@ -83,8 +85,14 @@ also show how source relationships enable decoding, forwarding and state retenti
 
 ## Build and install
 
-Download a matching Linux wheel from [Weft 1.0](https://github.com/Tianchen-ai/triton-weft/releases/tag/v1.0.0), then run `python -m pip install ./triton-*.whl numpy`.
-The release also provides complete source packages, the bilingual offline handbook and checksums.
+Install prebuilt Linux wheels directly from PyPI (`manylinux_2_28_x86_64` on x86_64; on `riscv64` / SG2044 upgrade `pip>=24.2` first for `manylinux_2_38_riscv64`):
+
+```sh
+python -m pip install -U "pip>=24.2"
+python -m pip install triton-weft numpy
+```
+
+Release archives also provide complete source packages, the bilingual offline handbook and checksums.
 
 The source tree builds without a `.git` directory. Use Python 3.10 or newer,
 Git, CMake, Ninja, GCC 12 or newer and the LLVM/MLIR revision in
@@ -109,7 +117,7 @@ the extension:
 
 ```sh
 LLVM_SYSPATH="$PWD/.deps/llvm" bash scripts/build-weft.sh
-python -c 'import triton; print("Weft", triton.__weft_version__, "on Triton", triton.__version__)'
+python -c 'import triton_weft, weft_core; print("triton-weft", triton_weft.__version__, "weft-core", weft_core.__version__)'
 ```
 
 LLVM installations with a target-specific library directory should pass that
@@ -125,10 +133,10 @@ Save this complete program as `quickstart.py` and run it after installation:
 ```python
 from __future__ import annotations
 import numpy as np
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def row_sum_squares(X: tl.View[tl.f32, (M, N)], Y: tl.View[tl.f32, (M,)],
                     BLOCK: tl.constexpr = 32):
     with tl.level.rows(M, group=1) as row:
@@ -161,22 +169,22 @@ python -m examples.weft.quickstart --dump-ir /tmp/weft-ir --export /tmp/weft-nat
 
 | Author object | Program expression | Information used by compilation |
 |---|---|---|
-| Stored fields | `@triton.encoding`, `tl.View` | Coordinates, bits, storage and alignment |
+| Stored fields | `@triton_weft.encoding`, `tl.View` | Coordinates, bits, storage and alignment |
 | Logical regions | `tl.level` | Independent outputs, grouping and active tails |
 | Shared values and state | `tl.stage`, `tl.state` | Input observations, initialization and updates |
 | Numerical groups | `tl.mac_groups`, `tl.widen`, `tl.reduce` | Local widths and conversion positions |
 | Execution class | `tl.dot(..., engine=...)` | Vector or legal matrix construction |
 
 Ordinary Python factories can bind Encodings and JIT helpers once. In the
-library's [`organized_projection.py`](python/triton/kernels/weft/ggml/blocks/mul_mat/organized_projection.py),
+library's [`organized_projection.py`](python/triton_weft/kernels/weft/ggml/blocks/mul_mat/organized_projection.py),
 Q4_K and Q6_K share the typed entry, preparation framework, weighted computation
 and both output-state traversals. Each format supplies its field helper; Q4_K
 also supplies its correction fields.
 
 [![Shared fields, weighted partials and output state](docs/weft/assets/paper/model.svg)](docs/weft/assets/paper/model.svg)
 
-[Online attention](python/triton/kernels/weft/attention/online_f32.py) and
-[Welford](python/triton/kernels/weft/programs/statistics.py) compose different
+[Online attention](python/triton_weft/kernels/weft/attention/online_f32.py) and
+[Welford](python/triton_weft/kernels/weft/programs/statistics.py) compose different
 coupled states through the same programming model.
 
 ## Run complete examples
@@ -196,7 +204,7 @@ the complete output against an independent reference. The product tests also
 cover factory specialization, native export/reload, logical tails and the x86
 integer/BF16 matrix paths. Matrix tests require the corresponding CPU facilities.
 
-Host programs under `triton.kernels.weft.programs` retain the normal `Program`,
+Host programs under `triton_weft.kernels.weft.programs` retain the normal `Program`,
 `Operators`, workspace, KV-cache, MoE and state-space interfaces. Import only the
 task or host integration needed by the application. The
 [handbook](docs/weft/index.md) and [example guide](examples/weft/README.md)
@@ -205,7 +213,7 @@ explain the language and deployment interfaces.
 ## Native deployment
 
 Call `compiled.export(directory)` to save the native library, typed ABI and
-runtime dependencies. `triton.runtime.weft.artifact.load(directory)` reloads it.
+runtime dependencies. `triton_weft.runtime.weft.artifact.load(directory)` reloads it.
 The SDK installs `<weft/runtime.h>` and `<weft/runtime.hpp>`; their source lives
 in `third_party/weft/runtime/include/weft`. The native ABI and include names are
 the same on both CPU families. See the
@@ -219,9 +227,9 @@ the same on both CPU families. See the
 
 | Component | Location |
 |---|---|
-| Language and frontend | `python/triton/language`, `python/triton/compiler` |
-| JIT, CPU backend and native calls | `python/triton/runtime`, `python/triton/backends/weft` |
-| Normal CPU kernel library | `python/triton/kernels/weft` |
+| Language and frontend | `python/triton_weft/language`, `python/triton_weft/compiler` |
+| JIT, CPU backend and native calls | `python/triton_weft/runtime`, `python/triton_weft/backends/weft` |
+| Normal CPU kernel library | `python/triton_weft/kernels/weft` |
 | Canonical IR and common analysis | `third_party/weft/lib/Dialect/Kernel`, `third_party/weft/lib/Analysis` |
 | Physical RISC-V IR | `third_party/weft/lib/Dialect/RISCV` |
 | Lowering, optimization and emission | `third_party/weft/lib/Target` |

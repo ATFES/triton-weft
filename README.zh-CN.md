@@ -17,9 +17,10 @@ Weft 将这些联系变成可编程的对象。编码视图描述存储字段，
 
 *同一个算子可以有不同的实现。Weft 在源程序中表达选定的组织，编译器把它映射到 CPU。*
 
-Triton–Weft 通过扩展 Triton 实现这一模型，沿用 `@triton.jit(model="weft")`
+Triton–Weft 在独立的 `triton_weft` 命名空间中实现这一模型，可与上游 GPU
+`triton` 在同一虚拟环境中并存。程序使用 `@triton_weft.jit(model="weft")`
 和熟悉的 `kernel[grid](...)` 调用方式，支持配置、自动调优、缓存及原生导出。
-可安装的 `triton.kernels.weft` 库提供稠密与量化投影、归一化、在线注意力、
+可安装的 `triton_weft.kernels.weft` 库提供稠密与量化投影、归一化、在线注意力、
 流式统计和带状态的模型组件，并共享格式定义与数值辅助函数。
 
 在 **543 项匹配算子对照**中，各平台相对优化库的几何平均加速为 **1.32–1.83×**。
@@ -27,9 +28,10 @@ Triton–Weft 通过扩展 Triton 实现这一模型，沿用 `@triton.jit(model
 **[Triton–Weft Bench](https://github.com/Tianchen-ai/triton-weft-bench)** 提供工作负载、
 参考实现、复现命令与[完整论文图集](https://tianchen-ai.github.io/triton-weft-bench/zh-CN/paper/gallery/)。
 
-Weft 的发布版本为 **1.0.0**，基于上游 Triton **3.8.0**。发行包版本为
-**`triton==3.8.0+weft.1.0.0`**；`triton.__weft_version__` 表示 Weft 版本，
-`triton.__version__` 保持上游基础版本。
+PyPI 发行包为 **`triton-weft==0.2.0`** 与 **`weft-core==0.2.0`**（基于上游 Triton
+**3.8.0**，提供 x86_64 `manylinux_2_28_x86_64` CPython 3.10–3.13 与 `riscv64`
+`manylinux_2_38_riscv64` CPython 3.10–3.11 预编译包）；`triton_weft.__version__`
+与 `weft_core.__version__` 标识当前安装版本。
 
 ## 性能、控制与复用
 
@@ -69,8 +71,14 @@ K3 另外展示一种参考后端。SG2044 使用 64 个应用线程，其余 CP
 
 ## 构建与安装
 
-从 [Weft 1.0 下载页](https://github.com/Tianchen-ai/triton-weft/releases/tag/v1.0.0)选择匹配的 Linux wheel，运行 `python -m pip install ./triton-*.whl numpy` 即可安装。
-发布页还提供完整源码包、双语离线工具书和校验和。
+可直接从 PyPI 安装 Linux 预编译包（x86_64 为 `manylinux_2_28_x86_64`；`riscv64` / SG2044 请先升级 `pip>=24.2` 以匹配 `manylinux_2_38_riscv64`）：
+
+```sh
+python -m pip install -U "pip>=24.2"
+python -m pip install triton-weft numpy
+```
+
+发布页同时提供完整源码包、双语离线工具书和校验和。
 
 源码在没有 `.git` 目录时也可构建。需要 Python 3.10 或更新版本、Git、CMake、
 Ninja、GCC 12 或更新版本，以及
@@ -94,7 +102,7 @@ bash scripts/build-llvm-project.sh
 
 ```sh
 LLVM_SYSPATH="$PWD/.deps/llvm" bash scripts/build-weft.sh
-python -c 'import triton; print("Weft", triton.__weft_version__, "on Triton", triton.__version__)'
+python -c 'import triton_weft, weft_core; print("triton-weft", triton_weft.__version__, "weft-core", weft_core.__version__)'
 ```
 
 若 LLVM 将库安装到目标专属目录，应传入该目录中的 `libomp.so`。
@@ -109,10 +117,10 @@ python -c 'import triton; print("Weft", triton.__weft_version__, "on Triton", tr
 ```python
 from __future__ import annotations
 import numpy as np
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def row_sum_squares(X: tl.View[tl.f32, (M, N)], Y: tl.View[tl.f32, (M,)],
                     BLOCK: tl.constexpr = 32):
     with tl.level.rows(M, group=1) as row:
@@ -142,21 +150,21 @@ python -m examples.weft.quickstart --dump-ir /tmp/weft-ir --export /tmp/weft-nat
 
 | 作者对象 | 程序表达 | 编译使用的信息 |
 |---|---|---|
-| 存储字段 | `@triton.encoding`、`tl.View` | 坐标、位宽、存储与对齐 |
+| 存储字段 | `@triton_weft.encoding`、`tl.View` | 坐标、位宽、存储与对齐 |
 | 逻辑区域 | `tl.level` | 独立输出、分组与有效尾部 |
 | 共享值与状态 | `tl.stage`、`tl.state` | 输入观察、初始化与更新 |
 | 数值分组 | `tl.mac_groups`、`tl.widen`、`tl.reduce` | 局部位宽与转换位置 |
 | 执行类别 | `tl.dot(..., engine=...)` | 向量或合法矩阵执行的构造 |
 
 普通 Python 工厂可以一次绑定 Encoding 和 JIT 辅助函数。
-库中的 [`organized_projection.py`](python/triton/kernels/weft/ggml/blocks/mul_mat/organized_projection.py)
+库中的 [`organized_projection.py`](python/triton_weft/kernels/weft/ggml/blocks/mul_mat/organized_projection.py)
 让 Q4_K 与 Q6_K 共用带类型入口、准备框架、加权计算和两种输出状态遍历。
 各格式提供自己的字段辅助函数，Q4_K 另外提供校正字段。
 
 [![共享字段、加权部分和与输出状态](docs/weft/assets/paper/model.svg)](docs/weft/assets/paper/model.svg)
 
-[在线注意力](python/triton/kernels/weft/attention/online_f32.py) 和
-[Welford](python/triton/kernels/weft/programs/statistics.py) 通过同一模型组合不同的耦合状态。
+[在线注意力](python/triton_weft/kernels/weft/attention/online_f32.py) 和
+[Welford](python/triton_weft/kernels/weft/programs/statistics.py) 通过同一模型组合不同的耦合状态。
 
 ## 运行完整示例
 
@@ -174,7 +182,7 @@ python -m pytest python/test/weft -s --tb=short
 产品测试还覆盖工厂特化、原生导出和重新加载、逻辑尾部，以及 x86 整数与 BF16
 矩阵路径。矩阵测试需要相应 CPU 能力。
 
-`triton.kernels.weft.programs` 中的主机程序提供 `Program`、`Operators`、
+`triton_weft.kernels.weft.programs` 中的主机程序提供 `Program`、`Operators`、
 工作空间、KV-cache、MoE 和状态空间接口。应用可以只导入所需任务与主机接入。
 [工具书](docs/weft/index.zh.md)与[示例指南](examples/weft/README.zh-CN.md)
 说明语言及部署接口。
@@ -182,7 +190,7 @@ python -m pytest python/test/weft -s --tb=short
 ## 原生部署
 
 `compiled.export(directory)` 保存原生库、带类型 ABI 和运行时依赖，
-`triton.runtime.weft.artifact.load(directory)` 重新加载。
+`triton_weft.runtime.weft.artifact.load(directory)` 重新加载。
 SDK 安装 `<weft/runtime.h>` 与 `<weft/runtime.hpp>`，源码位于
 `third_party/weft/runtime/include/weft`。两类 CPU 使用相同的原生 ABI 和头文件名。
 参见 [C++ 部署示例](examples/weft/deployment)与
@@ -195,9 +203,9 @@ SDK 安装 `<weft/runtime.h>` 与 `<weft/runtime.hpp>`，源码位于
 
 | 模块 | 位置 |
 |---|---|
-| 语言与前端 | `python/triton/language`、`python/triton/compiler` |
-| JIT、CPU 后端与原生调用 | `python/triton/runtime`、`python/triton/backends/weft` |
-| 正常 CPU 内核库 | `python/triton/kernels/weft` |
+| 语言与前端 | `python/triton_weft/language`、`python/triton_weft/compiler` |
+| JIT、CPU 后端与原生调用 | `python/triton_weft/runtime`、`python/triton_weft/backends/weft` |
+| 正常 CPU 内核库 | `python/triton_weft/kernels/weft` |
 | Canonical IR 与共同分析 | `third_party/weft/lib/Dialect/Kernel`、`third_party/weft/lib/Analysis` |
 | RISC-V 物理 IR | `third_party/weft/lib/Dialect/RISCV` |
 | 降低、优化与发射 | `third_party/weft/lib/Target` |
