@@ -146,9 +146,13 @@ jobs:
             OMP_LIB=$(find "$LLVM_SYSPATH/lib" -name "libomp.so" | head -n 1)
             OMP_INC=$(dirname "$(find "$LLVM_SYSPATH" -name "omp.h" | head -n 1)")
             python3 -m venv .venv-build
-            .venv-build/bin/pip install --upgrade pip "scikit-build-core>=0.10" "pybind11>=2.13" build wheel
+            .venv-build/bin/pip install --upgrade pip "scikit-build-core>=0.10" "pybind11>=2.13" build wheel auditwheel patchelf
+            mkdir -p raw-rv64 wheelhouse-rv64
             CMAKE_ARGS="-DLLVM_DIR=$LLVM_SYSPATH/lib/cmake/llvm -DMLIR_DIR=$LLVM_SYSPATH/lib/cmake/mlir -DWEFT_CLANG_ROOT=$LLVM_SYSPATH -DWEFT_OPENMP_LIBRARY=$OMP_LIB -DWEFT_OPENMP_INCLUDE_DIR=$OMP_INC" \
-              .venv-build/bin/python -m build --wheel --no-isolation third_party/weft --outdir wheelhouse-rv64
+              .venv-build/bin/python -m build --wheel --no-isolation third_party/weft --outdir raw-rv64
+            .venv-build/bin/auditwheel repair --only-plat --plat manylinux_2_38_riscv64 \
+              --exclude libweft_compiler.so --exclude libweft_runtime.so --exclude libomp.so \
+              -w wheelhouse-rv64 raw-rv64/weft_core-*.whl
             ls -lh wheelhouse-rv64
           '
       - uses: actions/upload-artifact@v4
