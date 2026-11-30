@@ -7,11 +7,11 @@ bytes; neither the declaration nor the kernel performs hidden preparation.
 from __future__ import annotations
 
 import numpy as np
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
 
-@triton.encoding
+@triton_weft.encoding
 class PackedNibbles:
     layout = (tl.bitorder.lsb_first, tl.byteorder.little)
     alignment = 1
@@ -19,7 +19,7 @@ class PackedNibbles:
     q: tl.u4[32] @ tl.grouped(elements=32) @ tl.bit_layers(elements=16, order=tl.lo_first)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def unpack(X: tl.View[PackedNibbles, (N,)], Y: tl.View[tl.u8, (N,)]):
     with tl.level.blocks(N, extent=32) as block:
         record = tl.load(X[block])

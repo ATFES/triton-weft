@@ -5,11 +5,11 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def row_sum_squares(X: tl.View[tl.f32, (M, N)], Y: tl.View[tl.f32, (M,)],
                     BLOCK: tl.constexpr = 32):
     with tl.level.rows(M, group=1) as row:

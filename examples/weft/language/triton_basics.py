@@ -5,19 +5,19 @@ From the repository root:
 """
 import argparse
 import numpy as np
-import triton
+import triton_weft
 
-import triton.language as tl
+import triton_weft.language as tl
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def affine(X, Y, N, scale, bias, B: tl.constexpr):
     offsets = tl.program_id(0) * B + tl.arange(0, B)
     values = tl.load(X + offsets, offsets < N, other=0.0)
     tl.store(Y + offsets, values * scale + bias, offsets < N)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def softmax_rows(X, Y, N, stride_x, stride_y, B: tl.constexpr):
     row = tl.program_id(0)
     columns = tl.arange(0, B)
@@ -26,7 +26,7 @@ def softmax_rows(X, Y, N, stride_x, stride_y, B: tl.constexpr):
     tl.store(Y + row * stride_y + columns, numerator / tl.sum(numerator, axis=0), columns < N)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def matmul(A, B, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     columns = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -43,7 +43,7 @@ def matmul(A, B, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexp
              (rows[:, None] < M) & (columns[None, :] < N))
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def scan_rows(X, Y, N, B: tl.constexpr):
     row = tl.program_id(0)
     columns = tl.arange(0, B)
@@ -51,7 +51,7 @@ def scan_rows(X, Y, N, B: tl.constexpr):
     tl.store(Y + row * N + columns, tl.cumsum(values, axis=0), columns < N)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def histogram(Indices, Counts, N, B: tl.constexpr):
     offsets = tl.program_id(0) * B + tl.arange(0, B)
     indices = tl.load(Indices + offsets, offsets < N, other=0)
@@ -67,7 +67,7 @@ def main():
     if args.operation == "affine":
         x = np.linspace(-1, 1, 131, dtype=np.float32)
         y = np.empty_like(x)
-        affine[(triton.cdiv(x.size, 64),)](x, y, x.size, 1.25, -0.5, B=64, **launch)
+        affine[(triton_weft.cdiv(x.size, 64),)](x, y, x.size, 1.25, -0.5, B=64, **launch)
     elif args.operation == "softmax":
         x = np.linspace(-2, 2, 4 * 117, dtype=np.float32).reshape(4, 117)
         y = np.empty_like(x)
@@ -84,7 +84,7 @@ def main():
     else:
         indices = np.arange(131, dtype=np.int32) % 16
         y = np.zeros(16, dtype=np.int32)
-        histogram[(triton.cdiv(indices.size, 32),)](indices, y, indices.size, B=32, **launch)
+        histogram[(triton_weft.cdiv(indices.size, 32),)](indices, y, indices.size, B=32, **launch)
     print(args.operation, y.shape, y.dtype)
     print(y.reshape(-1)[:16])
     if args.operation == "softmax":

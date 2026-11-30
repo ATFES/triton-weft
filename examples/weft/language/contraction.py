@@ -1,17 +1,17 @@
 """Compose a typed contraction with logical output regions and integer state.
 
 python -m examples.weft.language.contraction --engine vector
-python -m triton.tools.cpu --profile x86-amx --cpus 0 examples/weft/language/contraction.py --engine matrix
+python -m triton_weft.tools.cpu --profile x86-amx --cpus 0 examples/weft/language/contraction.py --engine matrix
 """
 from __future__ import annotations
 
 import argparse
 import numpy as np
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def contract(A: tl.View[tl.i8, (M, K)], B: tl.View[tl.i8, (N, K)],
              C: tl.View[tl.i32, (M, N)], ENGINE: tl.constexpr,
              MR: tl.constexpr = 4, NR: tl.constexpr = 4,
