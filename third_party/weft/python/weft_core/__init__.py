@@ -15,3 +15,8 @@ except Exception:
 def sdk_path():
     from pathlib import Path
     return Path(__file__).resolve().parent
+
+
+from .compile_ir import compile_weftir
+
+__all__ = ["__version__", "compile_weftir", "sdk_path"]

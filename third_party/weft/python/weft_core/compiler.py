@@ -82,20 +82,7 @@ def identity():
     path = Path(library()._name).resolve()
     stat = path.stat()
     return {"version": __version__, "compiler_abi": 1, "canonical_schema": 1,
-            "build": {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns},
-            "python_support": _python_support_identity()}
-
-
-@cache
-def _python_support_identity():
-    root = Path(__file__).parent
-    result = {}
-    for path in sorted(root.rglob("*.py")):
-        stat = path.stat()
-        result[str(path.relative_to(root))] = {
-            "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-        }
-    return hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+            "build": {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}}
 
 
 def _take(pointer):

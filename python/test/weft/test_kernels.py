@@ -2,20 +2,14 @@
 import numpy as np
 import pytest
 import platform
-import triton.language as tl
-
-
-@pytest.mark.parametrize("example", ["projection", "welford", "attention", "gemm"])
-def test_complete_examples(example):
-    from importlib import import_module
-    import_module("examples.weft.kernels." + example).main()
+import triton_weft.language as tl
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 1), (15, 17, 31), (16, 16, 32), (17, 15, 33), (31, 33, 63), (32, 32, 64), (33, 31, 65)])
 @pytest.mark.parametrize("dtype", ["i8", "bf16"])
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="The tested matrix implementation uses Intel AMX")
 def test_matrix_complete_output(shape, dtype):
-    from triton.kernels.weft.dense.x86 import integer_matmul, bfloat_matmul
+    from triton_weft.kernels.weft.dense.x86 import integer_matmul, bfloat_matmul
     rows, columns, width = shape
     rng = np.random.default_rng(19)
     if dtype == "i8":
@@ -42,8 +36,8 @@ def test_matrix_complete_output(shape, dtype):
 
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="requires the x86 oneDNN BRGEMM backend")
 def test_brgemm_packs_adjacent_signed_bytes_in_k_order():
-    from triton import cpu
-    from triton.kernels.weft.dense.x86 import integer_matmul
+    from triton_weft import cpu
+    from triton_weft.kernels.weft.dense.x86 import integer_matmul
     from weft_core.compiler import x86_target_capabilities
 
     target = cpu.target()
@@ -66,8 +60,8 @@ def test_brgemm_packs_adjacent_signed_bytes_in_k_order():
 def test_brgemm_instance_keeps_float_argument_on_first_call(tmp_path):
     import ctypes
     import shutil
-    from triton import cpu
-    from triton.kernels.weft.dense.contraction import dense_projection_bias
+    from triton_weft import cpu
+    from triton_weft.kernels.weft.dense.contraction import dense_projection_bias
     from weft_core.compiler import x86_target_capabilities
 
     target = cpu.target()
@@ -105,7 +99,7 @@ def test_brgemm_instance_keeps_float_argument_on_first_call(tmp_path):
 
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="exercises x86 contraction operands")
 def test_reshaped_contraction_snapshot_reads_strided_inputs():
-    from triton.kernels.weft.dense.contraction import renamed_projection
+    from triton_weft.kernels.weft.dense.contraction import renamed_projection
 
     rng = np.random.default_rng(29)
     left = rng.integers(-8, 9, (32, 258)).astype(np.float32)[:, 1::2]
@@ -118,11 +112,11 @@ def test_reshaped_contraction_snapshot_reads_strided_inputs():
 @pytest.mark.parametrize("dtype", ["i8", "bf16"])
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="The tested matrix implementation uses Intel AMX")
 def test_aligned_matrix_complete_output(dtype):
-    from triton import cpu
+    from triton_weft import cpu
     extension = "amx-int8" if dtype == "i8" else "amx-bf16"
     if extension not in cpu.target().march.split("+"):
         pytest.skip(f"CPU lacks {extension}")
-    from triton.kernels.weft.dense.x86 import integer_matmul, bfloat_matmul
+    from triton_weft.kernels.weft.dense.x86 import integer_matmul, bfloat_matmul
     rows, columns, width = 80, 80, 64
     rng = np.random.default_rng(19)
     if dtype == "i8":

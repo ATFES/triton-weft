@@ -89,7 +89,7 @@ def test_staged_observation_precedes_overwrite(shared):
 
 @pytest.mark.parametrize("function", [invalid_body_capture, invalid_sibling_capture, invalid_stage_update])
 def test_invalid_initialization_and_snapshot_write_are_rejected(function):
-    from triton.compiler.errors import CompilationError
+    from triton_weft.compiler.errors import CompilationError
     value = np.arange(7, dtype=np.float32)
     output = np.empty_like(value)
     with pytest.raises((CompilationError, ValueError)):
@@ -115,8 +115,8 @@ def test_loop_invariant_math_preserves_frontend_value_protocol():
 @pytest.mark.parametrize("control", ["for", "while", "conditional", "dynamic",
                                      "full_fork", "window_fork", "independent_slots"])
 def test_canonical_loop_keeps_previous_local_value(tmp_path, control):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
     value = '!weft_kernel.value<f32, [512], [1]>'
     view = '!weft_kernel.view<!weft_kernel.encoding<"f32", "dense", "dense.f32", []>, [512], [1]>'
     region = '!weft_kernel.slice<!weft_kernel.encoding<"f32", "dense", "dense.f32", []>, [512], [1]>'
@@ -200,7 +200,7 @@ def test_canonical_loop_keeps_previous_local_value(tmp_path, control):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     original = np.arange(512, dtype=np.float32)
     result, saved = np.empty_like(original), np.empty_like(original)
@@ -215,8 +215,8 @@ def test_canonical_loop_keeps_previous_local_value(tmp_path, control):
 
 
 def test_full_update_replaces_validity_and_preserves_snapshot(tmp_path):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
 
     view = '!weft_kernel.view<!weft_kernel.encoding<"f32", "dense", "dense.f32", []>, [4], [1]>'
     tile = '!weft_kernel.value<f32, [4], [1]>'
@@ -238,7 +238,7 @@ def test_full_update_replaces_validity_and_preserves_snapshot(tmp_path):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     original = np.arange(4, dtype=np.float32)
     output = np.full_like(original, -7)
@@ -249,8 +249,8 @@ def test_full_update_replaces_validity_and_preserves_snapshot(tmp_path):
 
 
 def test_row_window_updates_clip_and_wrap_each_row(tmp_path):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
 
     target = WeftDriver().get_current_target()
     if target.arch != "x86_64":
@@ -280,7 +280,7 @@ def test_row_window_updates_clip_and_wrap_each_row(tmp_path):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=target, options={"num_cpu_threads": 1})
+    kernel = triton_weft.compile(str(source), target=target, options={"num_cpu_threads": 1})
     x = np.arange(16, dtype=np.float32).reshape(2, 8)
     for shift in (0, 3, 6, 12, 254):
         y = np.empty_like(x)
@@ -294,8 +294,8 @@ def test_row_window_updates_clip_and_wrap_each_row(tmp_path):
 
 
 def test_dense_snapshot_with_runtime_row_and_column_strides(tmp_path):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
 
     target = WeftDriver().get_current_target()
     if target.arch != "x86_64":
@@ -314,7 +314,7 @@ def test_dense_snapshot_with_runtime_row_and_column_strides(tmp_path):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=target, options={"num_cpu_threads": 1})
+    kernel = triton_weft.compile(str(source), target=target, options={"num_cpu_threads": 1})
     data = np.arange(67 * 65, dtype=np.float32).reshape(67, 65)
     for x in (data[:, 1:33], data[:, 1::2]):
         y = np.full((67, 32), np.nan, dtype=np.float32)
@@ -325,8 +325,8 @@ def test_dense_snapshot_with_runtime_row_and_column_strides(tmp_path):
 @pytest.mark.parametrize("dtype", [np.int32, np.uint32, np.int64, np.uint64])
 @pytest.mark.parametrize("ordering", ["relaxed", "acquire", "release", "acq_rel", "seq_cst"])
 def test_canonical_scalar_atomic_returns_previous_value(tmp_path, dtype, ordering):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
     bits = np.dtype(dtype).itemsize * 8
     signed = np.issubdtype(dtype, np.signedinteger)
     family = ("i" if signed else "u") + str(bits)
@@ -350,7 +350,7 @@ def test_canonical_scalar_atomic_returns_previous_value(tmp_path, dtype, orderin
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     value = np.array([np.iinfo(dtype).max - 3], dtype=dtype)
     original = value.copy()
@@ -366,8 +366,8 @@ def test_canonical_scalar_atomic_returns_previous_value(tmp_path, dtype, orderin
 
 @pytest.mark.parametrize("format", ["f8E4M3FN", "f8E5M2"])
 def test_canonical_fp8_widening_all_encodings(tmp_path, format):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
     source = tmp_path / "fp8.weftir"
     source.write_text(f'''module {{
       "weft_kernel.kernel"() <{{arg_access = ["read", "write"],
@@ -383,7 +383,7 @@ def test_canonical_fp8_widening_all_encodings(tmp_path, format):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     bits = np.arange(256, dtype=np.uint8)
     output = np.empty(256, dtype=np.float32)
@@ -407,8 +407,8 @@ def test_canonical_fp8_widening_all_encodings(tmp_path, format):
 
 
 def test_canonical_bfloat_arithmetic_preserves_rounding(tmp_path):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
     source = tmp_path / "bfloat.weftir"
     source.write_text('''module {
       "weft_kernel.kernel"() <{arg_access = ["read", "read", "write"],
@@ -428,7 +428,7 @@ def test_canonical_bfloat_arithmetic_preserves_rounding(tmp_path):
         "weft_kernel.return"() : () -> ()
       }) : () -> ()
     }''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     left = np.array([0, 1, 0x007f, 0x0080, 0x3f80, 0x3f81, 0x3fff, 0x4001,
                      0x7f7f, 0x7f80, 0x7fc1, 0x8000, 0x8001, 0xbf81, 0xff80, 0xffc1] * 2, dtype=np.uint16)
@@ -448,8 +448,8 @@ def test_canonical_bfloat_arithmetic_preserves_rounding(tmp_path):
 @pytest.mark.parametrize("transpose_rhs", [False, True])
 @pytest.mark.parametrize("masked_tail", [False, True])
 def test_strided_outer_product_preserves_narrow_values(tmp_path, precision, transpose_rhs, masked_tail):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
 
     target = WeftDriver().get_current_target()
     if target.arch != "x86_64":
@@ -495,7 +495,7 @@ def test_strided_outer_product_preserves_narrow_values(tmp_path, precision, tran
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    compiled = triton.compile(str(source), target=target, options={"num_cpu_threads": 1})
+    compiled = triton_weft.compile(str(source), target=target, options={"num_cpu_threads": 1})
     # Nonparticipating padding contains NaNs. Every live product is exact.
     one = 0x3f80 if precision == "bf16" else 0x3c00
     left = np.full((m,k+3), 0x7fff, np.uint16)[:, :k]
@@ -516,10 +516,10 @@ def test_strided_outer_product_preserves_narrow_values(tmp_path, precision, tran
 @pytest.mark.parametrize("row", [0, 2])
 @pytest.mark.parametrize("offset", [0, 8])
 def test_canonical_field_store_through_record_subview(tmp_path, row, offset):
-    import triton
-    import triton.language as tl
-    from triton.backends.weft.driver import WeftDriver
-    from triton.integrations import ggml_formats as formats
+    import triton_weft
+    import triton_weft.language as tl
+    from triton_weft.backends.weft.driver import WeftDriver
+    from triton_weft.integrations import ggml_formats as formats
 
     encoded = '!weft_kernel.encoding<"Q8_0", "base", "Q8_0", []>'
     dense = '!weft_kernel.encoding<"i8", "dense", "dense.i8", []>'
@@ -552,7 +552,7 @@ def test_canonical_field_store_through_record_subview(tmp_path, row, offset):
         "weft_kernel.return"() : () -> ()
       }}) : () -> ()
     }}''')
-    kernel = triton.compile(str(source), target=WeftDriver().get_current_target(),
+    kernel = triton_weft.compile(str(source), target=WeftDriver().get_current_target(),
                             options={"num_cpu_threads": 1})
     source_bytes = np.arange(-8, 0, dtype=np.int8)
     storage = np.full((3, 2, 34), 77, dtype=np.uint8)
@@ -566,8 +566,8 @@ def test_canonical_field_store_through_record_subview(tmp_path, row, offset):
 @pytest.mark.parametrize("engine", ["auto", "onednn-brgemm-f32"])
 @pytest.mark.parametrize("scale_carry", [False, True])
 def test_brgemm_loop_accumulator_preserves_initial_snapshot(tmp_path, allow, engine, scale_carry):
-    import triton
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.backends.weft.driver import WeftDriver
     from weft_core.compiler import x86_target_capabilities
 
     target = WeftDriver().get_current_target()
@@ -613,7 +613,7 @@ def test_brgemm_loop_accumulator_preserves_initial_snapshot(tmp_path, allow, eng
         "weft_kernel.return"():()->()
       }}):()->()
     }}''')
-    kernel = triton.compile(str(source), target=target,
+    kernel = triton_weft.compile(str(source), target=target,
                             options={"num_cpu_threads": 1, "contraction_backend": "onednn-brgemm"})
     import re
     calls = re.findall(r"call void @__weft_onednn_brgemm_execute\([^\n]+", kernel.asm["llir"])
@@ -629,9 +629,9 @@ def test_brgemm_loop_accumulator_preserves_initial_snapshot(tmp_path, allow, eng
 
 @pytest.mark.parametrize("multiple", ["%k", "%unrelated"])
 def test_dynamic_brgemm_proves_the_reduction_extent(tmp_path, multiple):
-    import triton
-    from triton.compiler.errors import BackendCompilationError
-    from triton.backends.weft.driver import WeftDriver
+    import triton_weft
+    from triton_weft.compiler.errors import BackendCompilationError
+    from triton_weft.backends.weft.driver import WeftDriver
     from weft_core.compiler import x86_target_capabilities
 
     target = WeftDriver().get_current_target()
@@ -663,7 +663,7 @@ def test_dynamic_brgemm_proves_the_reduction_extent(tmp_path, multiple):
 
     if multiple == "%unrelated":
         with pytest.raises(BackendCompilationError, match="requires even reduction extent K"):
-            triton.compile(str(path), target=target)
+            triton_weft.compile(str(path), target=target)
         return
-    compiled = triton.compile(str(path), target=target)
+    compiled = triton_weft.compile(str(path), target=target)
     assert "__weft_onednn_brgemm_execute" in compiled.asm["llir"]

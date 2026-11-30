@@ -1,31 +1,44 @@
 [build-system]
-requires = ["setuptools>=40.8.0", "cmake>=3.20,<4.0", "ninja>=1.11.1", "pybind11>=2.13.1"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "triton-weft"
+version = "0.2.0"
+description = "CPU vector and matrix kernel frontend and runtime built on weft-core"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT AND Apache-2.0"}
+dependencies = [
+    "weft-core>=0.2.0,<0.3",
+]
+
+[project.urls]
+Repository = "https://github.com/Tianchen-ai/triton-weft"
+
+[project.entry-points."triton_weft.backends"]
+weft = "triton_weft.backends.weft"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+"" = "python"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["triton_weft*"]
 
 [tool.mypy]
 mypy_path = "$MYPY_CONFIG_FILE_DIR/python"
 files = [
-    "python/triton/knobs.py",
-    "python/triton/runtime/build.py",
-    "python/triton/runtime/driver.py",
-    "python/triton/_utils.py",
+    "python/triton_weft/knobs.py",
+    "python/triton_weft/runtime/build.py",
+    "python/triton_weft/runtime/driver.py",
+    "python/triton_weft/_utils.py",
 ]
 exclude = ["/build/"]
 follow_imports = "silent"
-
-[tool.yapf]
-based_on_style = "pep8"
-column_limit = 120
-disable_split_list_with_comment = true
-each_dict_entry_on_separate_line=false
-split_before_named_assigns = false
-split_complex_comprehension = true
-
-# We're incrementally switching from autopep8 to ruff.
-[tool.autopep8]
-aggressive = 1
-ignore = "E501,E701,E731,W690,W503"
-max_line_length = 88
 
 [tool.ruff]
 line-length = 120

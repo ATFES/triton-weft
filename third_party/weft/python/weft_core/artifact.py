@@ -36,6 +36,7 @@ class NativeArtifact:
         if not self.library.is_file():
             raise FileNotFoundError(self.library)
         self.metadata = metadata
+        self.hash = getattr(metadata, "hash", None)
         self._owner = owner
         self._module = None
         self._launcher = None

@@ -1,15 +1,15 @@
 """Core-model differential program: births, snapshots, aliases and handoff."""
 from __future__ import annotations
-import triton
-import triton.language as tl
+import triton_weft
+import triton_weft.language as tl
 
-@triton.jit
+@triton_weft.jit
 def coupled_update(a,b,delta):
     next_a=tl.i32(tl.i16(a+delta))
     next_b=b+next_a
     return next_a,next_b
 
-@triton.jit(model="weft",strided=("X","Y"))
+@triton_weft.jit(model="weft",strided=("X","Y"))
 def semantics_composition(X:tl.View[tl.i32,(M,N)],Init:tl.View[tl.i32,(M,)],Y:tl.View[tl.i32,(M,3)],
                           STEPS:tl.i32,*,ROWS:tl.constexpr,BLOCK:tl.constexpr):
     with tl.level.rows(M,group=ROWS) as rows:
@@ -32,7 +32,7 @@ def semantics_composition(X:tl.View[tl.i32,(M,N)],Init:tl.View[tl.i32,(M,)],Y:tl
         tl.store(Y[rows,2],a*tl.i32(0)+visits)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def invalid_body_capture(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
     with tl.level.rows(M,group=4) as rows:
         local=tl.load(X[rows])
@@ -40,7 +40,7 @@ def invalid_body_capture(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
         tl.store(Y[rows],shared)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def invalid_sibling_capture(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
     with tl.level.rows(M,group=4) as rows:
         acc=tl.state(tl.f32,[4],init=0)
@@ -48,7 +48,7 @@ def invalid_sibling_capture(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
         tl.store(Y[rows],shared)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def invalid_stage_update(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
     with tl.level.rows(M,group=4) as rows:
         shared=tl.stage(tl.load(X[rows]))
@@ -56,7 +56,7 @@ def invalid_stage_update(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)]):
         tl.store(Y[rows],shared)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def static_births(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)],*,SHARED:tl.constexpr):
     with tl.level.rows(M,group=4) as rows:
         if SHARED:
@@ -67,7 +67,7 @@ def static_births(X:tl.View[tl.f32,(M,)],Y:tl.View[tl.f32,(M,)],*,SHARED:tl.cons
         tl.store(Y[rows],shared)
 
 
-@triton.jit
+@triton_weft.jit
 def count_helper_rows(M):
     visits=tl.i32(0)
     with tl.level.rows(M,group=4) as rows:
@@ -75,20 +75,20 @@ def count_helper_rows(M):
     return visits
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def lexical_helper_extent(X:tl.View[tl.i32,(M,)],Y:tl.View[tl.i32,(2,)],COUNT:tl.i32):
     # The helper's M is its explicit actual argument, not the caller's shape.
     tl.store(Y[0],count_helper_rows(COUNT))
     tl.store(Y[1],count_helper_rows(COUNT//tl.i32(2)))
 
 
-@triton.jit
+@triton_weft.jit
 def copy_window(X:tl.View[tl.i32,(R,)],Y:tl.View[tl.i32,(R,)]):
     with tl.level.rows(R,group=4) as rows:
         tl.store(Y[rows],tl.load(X[rows])+tl.i32(1))
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def composed_windows(Padding:tl.View[tl.i32,(4,)],X:tl.View[tl.i32,(M,)],
                      Y:tl.View[tl.i32,(M,)],COUNT:tl.i32):
     x=tl.subview(X,offsets=(0,),extents=(COUNT-tl.i32(0),))
@@ -96,18 +96,18 @@ def composed_windows(Padding:tl.View[tl.i32,(4,)],X:tl.View[tl.i32,(M,)],
     copy_window(x,y)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def mismatched_windows(X:tl.View[tl.i32,(M,)],Y:tl.View[tl.i32,(M,)],COUNT:tl.i32):
     x=tl.subview(X,offsets=(0,),extents=(COUNT,))
     copy_window(x,Y)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def static_window_copy(X:tl.View[tl.i32,(M,)],Y:tl.View[tl.i32,(M,)],*,M:tl.constexpr):
     copy_window(X,Y)
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def dense_index_conversion(Y:tl.View[tl.i64,(N,)]):
     with tl.level.blocks(N,extent=64) as n:
         indices=tl.arange(0,64,dtype=tl.index,axis="n")
@@ -115,7 +115,7 @@ def dense_index_conversion(Y:tl.View[tl.i64,(N,)]):
         tl.store(Y[n],converted*tl.i64(4294967291)+tl.i64(17))
 
 
-@triton.jit(model="weft")
+@triton_weft.jit(model="weft")
 def loop_invariant_logical_math(X: tl.View[tl.f32, (N,)], Y: tl.View[tl.f32, (N,)]):
     for row in range(N):
         probability = tl.exp(tl.load(X[row]))
