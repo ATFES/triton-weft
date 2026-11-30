@@ -1,0 +1,189 @@
+name: Release weft-core and triton-weft
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish built distributions to PyPI'
+        type: boolean
+        default: false
+      include_riscv64:
+        description: 'Build native riscv64 wheel on self-hosted rvv runner'
+        type: boolean
+        default: false
+      auth_method:
+        description: 'PyPI authentication method (oidc Trusted Publisher or PYPI_API_TOKEN secret)'
+        type: choice
+        options:
+          - oidc
+          - token
+        default: oidc
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-triton-weft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip build twine
+      - name: Build triton-weft pure-Python wheel and sdist
+        env:
+          CI_RELEASE_BUILD: '1'
+          WEFT_RELEASE_BUILD: '1'
+        run: |
+          python -m build . --outdir dist
+          python -m build third_party/weft --sdist --outdir dist
+          twine check dist/*
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: triton-weft-pure-dist
+          path: dist/*
+
+  build-weft-core-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build weft-core manylinux_2_28_x86_64 wheels
+        run: |
+          mkdir -p wheelhouse
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -v "$PWD/wheelhouse:/wheelhouse" \
+            quay.io/pypa/manylinux_2_28_x86_64:latest \
+            bash -lc '
+              set -euo pipefail
+              WORK=/tmp/weft-ml228
+              mkdir -p "$WORK"
+              PY310=/opt/python/cp310-cp310/bin/python
+              "$PY310" -m venv "$WORK/tools"
+              "$WORK/tools/bin/pip" install -q --upgrade pip ninja
+              export PATH="$WORK/tools/bin:$PATH"
+
+              REV=$(/opt/python/cp310-cp310/bin/python -c "import json; print(json.load(open(\"/repo/cmake/llvm-info.json\"))[\"llvm_hash\"])")
+              BNUM=$(/opt/python/cp310-cp310/bin/python -c "import json; print(json.load(open(\"/repo/cmake/llvm-info.json\"))[\"build_number\"])")
+              SHA=$(/opt/python/cp310-cp310/bin/python -c "import json; print(json.load(open(\"/repo/cmake/llvm-info.json\"))[\"sha256sum\"][\"almalinux-x64\"])")
+              SHORT="${REV:0:8}"
+              TARBALL="$WORK/llvm-${SHORT}-almalinux-x64-${BNUM}.tar.gz"
+              curl -fL --retry 3 -o "$TARBALL" "https://oaitriton.blob.core.windows.net/public/llvm-builds/llvm-${SHORT}-almalinux-x64-${BNUM}.tar.gz"
+              echo "$SHA  $TARBALL" | sha256sum -c -
+              mkdir -p "$WORK/llvm-extract"
+              tar -xzf "$TARBALL" -C "$WORK/llvm-extract"
+              mv "$WORK/llvm-extract"/* "$WORK/llvm"
+
+              git init "$WORK/llvm-src"
+              git -C "$WORK/llvm-src" remote add origin https://github.com/llvm/llvm-project.git
+              git -C "$WORK/llvm-src" sparse-checkout init --cone
+              git -C "$WORK/llvm-src" sparse-checkout set runtimes cmake openmp third-party llvm/cmake llvm/utils
+              git -C "$WORK/llvm-src" fetch --depth 1 origin "$REV"
+              git -C "$WORK/llvm-src" checkout --detach FETCH_HEAD
+              git -C "$WORK/llvm-src" show FETCH_HEAD:llvm/LICENSE.TXT > "$WORK/llvm/LICENSE.TXT"
+
+              cmake -S "$WORK/llvm-src/runtimes" -B "$WORK/omp-build" -G Ninja \
+                -DLLVM_ENABLE_RUNTIMES=openmp -DLLVM_INCLUDE_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER="$WORK/llvm/bin/clang" -DCMAKE_CXX_COMPILER="$WORK/llvm/bin/clang++" \
+                -DCMAKE_C_FLAGS="--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr" \
+                -DCMAKE_CXX_FLAGS="--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr" \
+                -DCMAKE_INSTALL_PREFIX="$WORK/openmp"
+              cmake --build "$WORK/omp-build" --parallel 4
+              cmake --install "$WORK/omp-build"
+              OMP_LIB=$(find "$WORK/openmp" -name "libomp.so" | head -n 1)
+              OMP_INC=$(dirname "$(find "$WORK/openmp" -name "omp.h" | head -n 1)")
+
+              # Build shared SDK once, then package per Python ABI
+              cmake -S /repo/third_party/weft -B "$WORK/sdk-build" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$WORK/sdk" \
+                -DWEFT_BUILD_PYTHON=OFF \
+                -DLLVM_DIR="$WORK/llvm/lib/cmake/llvm" \
+                -DMLIR_DIR="$WORK/llvm/lib/cmake/mlir" \
+                -DWEFT_CLANG_ROOT="$WORK/llvm" \
+                -DWEFT_OPENMP_LIBRARY="$OMP_LIB" \
+                -DWEFT_OPENMP_INCLUDE_DIR="$OMP_INC"
+              cmake --build "$WORK/sdk-build" --parallel 4
+              cmake --install "$WORK/sdk-build"
+
+              export CI_RELEASE_BUILD=1 WEFT_RELEASE_BUILD=1
+              for abi in cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do
+                PY="/opt/python/$abi/bin/python"
+                "$PY" -m pip install -q "scikit-build-core>=0.10" "pybind11>=2.13" build wheel
+                rm -rf "$WORK/raw-$abi" && mkdir -p "$WORK/raw-$abi"
+                CMAKE_ARGS="-DWEFT_CORE_SDK=$WORK/sdk" "$PY" -m build --wheel --no-isolation /repo/third_party/weft -o "$WORK/raw-$abi"
+                auditwheel repair --only-plat --plat manylinux_2_28_x86_64 \
+                  --exclude libweft_compiler.so --exclude libweft_runtime.so --exclude libomp.so \
+                  -w /wheelhouse "$WORK/raw-$abi"/weft_core-*.whl
+              done
+              ls -lh /wheelhouse
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weft-core-x86_64-wheels
+          path: wheelhouse/*.whl
+
+  build-weft-core-riscv64:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_riscv64
+    runs-on: [self-hosted, linux, rvv]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native riscv64 weft-core wheel in-place
+        env:
+          CI_RELEASE_BUILD: '1'
+          WEFT_RELEASE_BUILD: '1'
+          LDFLAGS: '-Wl,--no-relax'
+        run: |
+          flock -w 600 /tmp/compilerinfra-rvv.lock bash -lc '
+            set -euo pipefail
+            : "${LLVM_SYSPATH:?Set LLVM_SYSPATH on the rvv runner}"
+            OMP_LIB=$(find "$LLVM_SYSPATH/lib" -name "libomp.so" | head -n 1)
+            OMP_INC=$(dirname "$(find "$LLVM_SYSPATH" -name "omp.h" | head -n 1)")
+            python3 -m venv .venv-build
+            .venv-build/bin/pip install --upgrade pip "scikit-build-core>=0.10" "pybind11>=2.13" build wheel
+            CMAKE_ARGS="-DLLVM_DIR=$LLVM_SYSPATH/lib/cmake/llvm -DMLIR_DIR=$LLVM_SYSPATH/lib/cmake/mlir -DWEFT_CLANG_ROOT=$LLVM_SYSPATH -DWEFT_OPENMP_LIBRARY=$OMP_LIB -DWEFT_OPENMP_INCLUDE_DIR=$OMP_INC" \
+              .venv-build/bin/python -m build --wheel --no-isolation third_party/weft --outdir wheelhouse-rv64
+            ls -lh wheelhouse-rv64
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weft-core-riscv64-wheels
+          path: wheelhouse-rv64/*.whl
+
+  publish:
+    needs: [build-triton-weft, build-weft-core-x86_64]
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-dist'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'weft-core-*-wheels'
+          path: dist
+          merge-multiple: true
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        if: ${{ (inputs.auth_method || 'oidc') == 'oidc' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+      - name: Publish to PyPI via API token fallback
+        if: ${{ inputs.auth_method == 'token' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
