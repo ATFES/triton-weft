@@ -4,7 +4,12 @@ This package deliberately provides no Python parser, JIT decorator or tuner.
 The embedding language owns those services.
 """
 
-__version__ = "0.2.0"
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("weft-core")
+except Exception:
+    __version__ = "0.2.0"
 
 
 def sdk_path():

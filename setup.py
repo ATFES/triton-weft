@@ -587,16 +587,74 @@ def get_git_version_suffix():
         return get_git_commit_hash()
 
 
+def _weft_git_version_segment(root: Path) -> str:
+    import hashlib
+
+    pkg_info = root / "PKG-INFO"
+    if not (root / ".git").exists() and pkg_info.is_file():
+        m = re.search(
+            r"(?m)^Version:\s*\S+?(\+weft\.[^\s]+)$",
+            pkg_info.read_text(encoding="utf-8", errors="replace"),
+        )
+        if m:
+            return m.group(1)
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if Path(top).resolve() != root.resolve():
+            return ""
+        count = subprocess.check_output(
+            ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        sha = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        diff = subprocess.check_output(
+            ["git", "-C", str(root), "diff", "--no-ext-diff", "--binary", "HEAD", "--"],
+            stderr=subprocess.DEVNULL,
+        )
+        untracked = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
+            stderr=subprocess.DEVNULL,
+        )
+        dirty = ""
+        if diff or untracked:
+            h = hashlib.sha256(diff)
+            for raw in sorted(set(untracked.split(b"\0")) - {b""}):
+                p = root / os.fsdecode(raw)
+                h.update(raw + b"\0")
+                if p.is_file():
+                    h.update(p.read_bytes())
+            dirty = f".d{h.hexdigest()[:8]}"
+        if count.isdigit() and sha:
+            return f".{count}.g{sha}{dirty}"
+    except Exception:
+        pass
+    return ""
+
+
 def get_triton_version_suffix():
-    # Keep the upstream package version while identifying the Weft release.
+    # Keep the upstream package version while identifying the Weft release and commit.
     env_sfx = os.environ.get("TRITON_WHEEL_VERSION_SUFFIX")
     if env_sfx is not None:
         if not re.fullmatch(r"\+weft\.[0-9]+(?:\.[0-9A-Za-z]+)*", env_sfx):
             raise ValueError("TRITON_WHEEL_VERSION_SUFFIX must be +weft.<release>")
         return env_sfx
     import runpy
-    release = runpy.run_path(str(Path(__file__).parent / "python/triton/_weft_version.py"))["__version__"]
-    return "+weft." + release
+
+    root = Path(__file__).resolve().parent
+    seg = _weft_git_version_segment(root)
+    if seg.startswith("+weft."):
+        return seg
+    release = runpy.run_path(str(root / "python/triton/_weft_version.py"))["__version__"]
+    return "+weft." + release + seg
 
 
 # keep it separate for easy substitution
@@ -624,7 +682,7 @@ setup(
     long_description="",
     license="MIT AND Apache-2.0",
     install_requires=[
-        "weft-core==0.1.1",
+        "weft-core>=0.2.0,<0.3",
         "importlib-metadata; python_version < '3.10'",
     ],
     packages=list(get_packages()),
