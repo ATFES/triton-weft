@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "weft-core"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Shared Canonical kernel compiler and native runtime for embedded DSLs"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
@@ -14,3 +14,8 @@ experimental = true
 wheel.packages = ["python/weft_core"]
 cmake.args = ["-DWEFT_INSTALL_ROOT=weft_core", "-DWEFT_BUILD_PYTHON=ON"]
 sdist.exclude = [".local", "__pycache__"]
+
+[tool.scikit-build.metadata.version]
+provider = "weft_version"
+provider-path = "cmake"
+version = "0.2.0"
